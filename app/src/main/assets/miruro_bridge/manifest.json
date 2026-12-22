@@ -1,0 +1,29 @@
+{
+  "manifest_version": 2,
+  "name": "Ani-Core Miruro Bridge",
+  "version": "1.1.0",
+  "description": "Read-only page inspection and search extraction bridge restricted strictly to verified miruro.cx pages.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "miruro-bridge@anicore.local"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "nativeMessagingFromContent",
+    "geckoViewAddons"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://miruro.cx/*",
+        "https://*.miruro.cx/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_end",
+      "all_frames": false
+    }
+  ]
+}
