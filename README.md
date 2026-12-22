@@ -1,6 +1,10 @@
 # 🎬 ani-core
 
 <p align="center">
+  <img src="ani-core-banner.png" alt="Ani-Core — Stream, Discover, Enjoy" width="100%">
+</p>
+
+<p align="center">
   <b>Ani-Core — Native Android anime discovery, streaming, offline download, and subtitle translation app</b>
 </p>
 
