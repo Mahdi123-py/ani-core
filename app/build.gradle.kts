@@ -19,12 +19,8 @@ android {
     targetSdk = 36
     versionCode = 1
     versionName = "1.0"
-    ndkVersion = "30.0.16248370"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-    ndk {
-    }
   }
 
   androidResources {
@@ -40,12 +36,12 @@ android {
   packaging {
     jniLibs {
       useLegacyPackaging = true
-    }
-  }
-
-  bundle {
-    abi {
-      enableSplit = true
+      // Exclude unused 32-bit x86 transitive libs so the Universal APK strictly ships
+      // arm64-v8a, armeabi-v7a, and x86_64 (matching our three Aether ABIs).
+      excludes += listOf("lib/x86/**", "lib/x86/*.so")
+      // Prebuilt Rust/Go PIE executables are already stripped; keepDebugSymbols prevents
+      // NDK llvm-strip (e.g., NDK r30) from rewriting their ELF section headers across machines.
+      keepDebugSymbols += listOf("**/libaether.so", "**/libpsiphon.so")
     }
   }
 
@@ -54,7 +50,13 @@ android {
       isEnable = true
       reset()
       include("arm64-v8a", "armeabi-v7a", "x86_64")
-      isUniversalApk = false
+      isUniversalApk = true
+    }
+  }
+
+  bundle {
+    abi {
+      enableSplit = true
     }
   }
 
@@ -108,6 +110,47 @@ secrets {
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+
+// Ensures every target ABI has its required prebuilt Aether and Psiphon binaries before packaging.
+val verifyAetherJniLibs by tasks.registering {
+  group = "verification"
+  description = "Verifies libaether.so and libpsiphon.so exist for arm64-v8a, armeabi-v7a, and x86_64."
+  val requiredAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+  val requiredLibs = listOf("libaether.so", "libpsiphon.so")
+  val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
+  doLast {
+    val missing = mutableListOf<String>()
+    requiredAbis.forEach { abi ->
+      requiredLibs.forEach { lib ->
+        val file = jniLibsDir.file("$abi/$lib").asFile
+        if (!file.exists() || file.length() <= 0L) {
+          missing += "$abi/$lib"
+        }
+      }
+    }
+    if (missing.isNotEmpty()) {
+      throw GradleException(
+        "Missing required Aether native binaries in app/src/main/jniLibs/: ${missing.joinToString(", ")}"
+      )
+    }
+  }
+}
+
+tasks.named("preBuild") {
+  dependsOn(verifyAetherJniLibs)
+}
+
+tasks.register("buildAllDebugApks") {
+  group = "build"
+  description = "Builds Universal, arm64-v8a, armeabi-v7a, and x86_64 debug APKs."
+  dependsOn(verifyAetherJniLibs, "assembleDebug")
+}
+
+tasks.register("buildAllReleaseApks") {
+  group = "build"
+  description = "Builds Universal, arm64-v8a, armeabi-v7a, and x86_64 release APKs."
+  dependsOn(verifyAetherJniLibs, "assembleRelease")
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
