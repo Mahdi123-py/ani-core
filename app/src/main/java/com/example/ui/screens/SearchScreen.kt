@@ -626,7 +626,7 @@ fun SearchScreen(
         LaunchedEffect(uiState.showVerificationDialog, uiState.pendingVerificationQuery) {
             if (uiState.showVerificationDialog) {
                 val query = uiState.pendingVerificationQuery ?: uiState.executedQuery
-                activeViewModel.onVerificationCancelled()
+                activeViewModel.dismissLocalVerificationPromptForGlobalHost()
                 globalVerificationManager.notifyChallengeDetected(
                     operation = PendingMiruroOperation(
                         id = "search:${query.ifBlank { "default" }}",

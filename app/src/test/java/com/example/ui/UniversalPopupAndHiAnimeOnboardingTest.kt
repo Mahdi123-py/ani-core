@@ -2,9 +2,17 @@ package com.example.ui
 
 import android.content.Context
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -25,10 +33,14 @@ import com.example.data.models.AnimeSource
 import com.example.data.models.HomeCategory
 import com.example.data.repository.AnimeRepository
 import com.example.network.AetherNativeBridge
+import com.example.ui.components.AnimekoNavigationBar
+import com.example.ui.components.AnimekoNavigationRail
+import com.example.ui.components.AnimekoTopAppBar
 import com.example.ui.components.FloatingOverlayLayout
 import com.example.ui.components.FloatingStatusOverlayStack
 import com.example.ui.components.FloatingVpnIndicator
 import com.example.ui.components.GlobalMiruroVerificationIndicator
+import com.example.ui.components.NavTab
 import com.example.ui.onboarding.OnboardingPreferences
 import com.example.ui.onboarding.OnboardingScreen
 import com.example.ui.screens.HomeFeedViewModel
@@ -188,6 +200,164 @@ class UniversalPopupAndHiAnimeOnboardingTest {
 
         composeTestRule.onNodeWithTag("global_verification_retry_button").performClick()
         assertEquals(1, retries)
+    }
+
+    @Test
+    fun floatingOverlayStack_staysBottomRightAlignedAboveVpnAcrossTabsAndZOrder() {
+        var currentTab by mutableStateOf(NavTab.HOME)
+        composeTestRule.setContent {
+            AnimekoTheme(darkTheme = true, dynamicColor = false) {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val useRail = maxWidth >= 600.dp && currentTab != NavTab.SETTINGS
+                    val showBottomBar = !useRail && currentTab != NavTab.SETTINGS
+                    val showTopBar = currentTab == NavTab.HOME || currentTab == NavTab.CALENDAR
+
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        if (useRail) {
+                            AnimekoNavigationRail(currentTab = currentTab, onTabSelected = { currentTab = it })
+                        }
+                        Scaffold(
+                            modifier = Modifier.weight(1f),
+                            topBar = {
+                                if (showTopBar) {
+                                    AnimekoTopAppBar(
+                                        title = if (currentTab == NavTab.CALENDAR) "Schedule" else "Ani-Core",
+                                        onSettingsClick = {}
+                                    )
+                                }
+                            },
+                            bottomBar = {
+                                if (showBottomBar) {
+                                    AnimekoNavigationBar(currentTab = currentTab, onTabSelected = { currentTab = it })
+                                }
+                            }
+                        ) { paddingValues ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(top = if (showTopBar) paddingValues.calculateTopPadding() else 0.dp)
+                            )
+                        }
+                    }
+
+                    FloatingStatusOverlayStack(
+                        bottomMargin = if (showBottomBar) {
+                            FloatingOverlayLayout.BottomMarginWithBar
+                        } else {
+                            FloatingOverlayLayout.BottomMarginNoBar
+                        },
+                        modifier = Modifier.align(Alignment.BottomEnd)
+                    ) {
+                        GlobalMiruroVerificationIndicator(
+                            state = GlobalVerificationState.VERIFICATION_REQUIRED,
+                            isVisible = true,
+                            lastError = null,
+                            onOpenVerification = {},
+                            onRetry = {}
+                        )
+                        if (currentTab != NavTab.SETTINGS) {
+                            FloatingVpnIndicator(onOpenVpnSettings = {})
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify z-order constants keep verification above VPN and overlay stack above content
+        assertTrue(FloatingOverlayLayout.OverlayZIndex > 0f)
+        assertTrue(FloatingOverlayLayout.VerificationZIndex > 0f)
+
+        // Check Home, Calendar, Search tabs (all show bottom bar + VPN below verification)
+        for (tab in listOf(NavTab.HOME, NavTab.CALENDAR, NavTab.SEARCH)) {
+            composeTestRule.runOnIdle { currentTab = tab }
+            composeTestRule.waitForIdle()
+
+            val verificationBounds = composeTestRule
+                .onNodeWithTag("global_miruro_verification_indicator")
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
+            val vpnBounds = composeTestRule
+                .onNodeWithTag("floating_vpn_indicator")
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
+            val navBarBounds = composeTestRule
+                .onNodeWithTag("nav_tab_home")
+                .getUnclippedBoundsInRoot()
+
+            val gapDp = (vpnBounds.top - verificationBounds.bottom).value
+            assertTrue("Tab $tab: expected >= 8dp gap above VPN, got ${gapDp}dp", gapDp >= 8f)
+            assertTrue(
+                "Tab $tab: right edges must align (${verificationBounds.right} vs ${vpnBounds.right})",
+                kotlin.math.abs((verificationBounds.right - vpnBounds.right).value) <= 1f
+            )
+            assertTrue("Tab $tab: VPN popup must sit above bottom nav bar", vpnBounds.bottom <= navBarBounds.top)
+            assertTrue("Tab $tab: verification popup must stay in bottom half", verificationBounds.top.value > 445f)
+            assertTrue("Tab $tab: verification popup must stay near right edge", verificationBounds.right.value >= 390f)
+        }
+
+        // Check Settings tab (no bottom bar, VPN hidden, verification remains bottom-right)
+        composeTestRule.runOnIdle { currentTab = NavTab.SETTINGS }
+        composeTestRule.waitForIdle()
+        val settingsBounds = composeTestRule
+            .onNodeWithTag("global_miruro_verification_indicator")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        assertTrue("Settings: expected verification popup in bottom-right", settingsBounds.bottom.value > 800f)
+        assertTrue("Settings: expected right edge near screen end", settingsBounds.right.value >= 390f)
+    }
+
+    @Config(qualifiers = "w891dp-h411dp-land")
+    @Test
+    fun floatingOverlayStack_remainsBottomRightAboveVpnInLandscapeWithRail() {
+        composeTestRule.setContent {
+            AnimekoTheme(darkTheme = true, dynamicColor = false) {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val useRail = maxWidth >= 600.dp
+                    val showBottomBar = !useRail
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        if (useRail) {
+                            AnimekoNavigationRail(currentTab = NavTab.HOME, onTabSelected = {})
+                        }
+                        Scaffold(modifier = Modifier.weight(1f)) { paddingValues ->
+                            Box(modifier = Modifier.fillMaxSize().padding(paddingValues))
+                        }
+                    }
+                    FloatingStatusOverlayStack(
+                        bottomMargin = if (showBottomBar) {
+                            FloatingOverlayLayout.BottomMarginWithBar
+                        } else {
+                            FloatingOverlayLayout.BottomMarginNoBar
+                        },
+                        modifier = Modifier.align(Alignment.BottomEnd)
+                    ) {
+                        GlobalMiruroVerificationIndicator(
+                            state = GlobalVerificationState.MANUAL_VERIFICATION_REQUIRED,
+                            isVisible = true,
+                            lastError = null,
+                            onOpenVerification = {},
+                            onRetry = {}
+                        )
+                        FloatingVpnIndicator(onOpenVpnSettings = {})
+                    }
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        val verificationBounds = composeTestRule
+            .onNodeWithTag("global_miruro_verification_indicator")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        val vpnBounds = composeTestRule
+            .onNodeWithTag("floating_vpn_indicator")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+
+        assertTrue("Landscape: verification must be above VPN", verificationBounds.bottom <= vpnBounds.top)
+        assertTrue("Landscape: right edges must align", kotlin.math.abs((verificationBounds.right - vpnBounds.right).value) <= 1f)
+        assertTrue("Landscape: verification must be in bottom half", verificationBounds.top.value > 205f)
+        assertTrue("Landscape: right edge must sit near right edge of 891dp screen", verificationBounds.right.value >= 860f)
+        assertTrue("Landscape: VPN popup must stay near bottom edge", vpnBounds.bottom.value >= 340f)
     }
 
     @Test

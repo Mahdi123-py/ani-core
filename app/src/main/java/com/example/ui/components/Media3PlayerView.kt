@@ -694,18 +694,27 @@ fun Media3PlayerView(
     val ownsExoPlayer = exoPlayerOverride == null
     val exoPlayer = remember(effectiveAnimeId, effectiveEpisodeNumber, offlineLocalFilePath, isExplicitOfflineLaunch, exoPlayerOverride) {
         (exoPlayerOverride ?: run {
+            val netManager = AniCoreNetworkManager.getInstance(context)
+            val geckoManager = runCatching {
+                com.example.data.anicli.MiruroGeckoManager.getInstance(context)
+            }.getOrNull()
             val callFactory = okhttp3.Call.Factory { request ->
-                AniCoreNetworkManager.getInstance(context)
+                netManager
                     .getOkHttpClient(com.example.network.TrafficPurpose.STREAM)
                     .newCall(request)
             }
 
             val mergedHeaders = initialSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers
+            val isMiruroMedia = com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(stream.url) ||
+                com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(onlineStream?.url) ||
+                stream.subtitles.any { com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(it.url) } ||
+                (onlineStream?.subtitles?.any { com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(it.url) } == true)
+            val resolvedUa = com.example.data.anicli.MiruroHeaderPolicy.findHeaderIgnoreCase(mergedHeaders, "User-Agent")
+                ?: (if (isMiruroMedia) geckoManager?.getResolvedUserAgent() else null)
+                ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
             val httpDataSourceFactory = OkHttpDataSource.Factory(callFactory).apply {
-                setUserAgent(
-                    mergedHeaders["User-Agent"]
-                        ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                )
+                setUserAgent(resolvedUa)
                 val reqHeaders = mutableMapOf<String, String>()
                 mergedHeaders.forEach { (k, v) ->
                     reqHeaders[k] = v
@@ -714,8 +723,14 @@ fun Media3PlayerView(
                     setDefaultRequestProperties(reqHeaders)
                 }
             }
+            val routingDataSourceFactory = MiruroRoutingDataSourceFactory(
+                fallbackFactory = httpDataSourceFactory,
+                geckoManager = geckoManager,
+                isVpnConnected = { netManager.shouldBypassGeckoMediaForAether() },
+                defaultHeaders = mergedHeaders
+            )
 
-            val defaultDataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+            val defaultDataSourceFactory = DefaultDataSource.Factory(context, routingDataSourceFactory)
             val mediaSourceFactory = DefaultMediaSourceFactory(context)
                 .setDataSourceFactory(defaultDataSourceFactory)
 
@@ -1062,7 +1077,7 @@ fun Media3PlayerView(
                     targetLanguageCode = targetLang.code,
                     targetLanguageDisplayName = targetLang.displayName,
                     providerId = providerId,
-                    headers = stream.headers,
+                    headers = currentSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers,
                     onProgress = { current, total, provider, status ->
                         translationProgressCurrent = current
                         translationProgressTotal = total

@@ -45,6 +45,7 @@ data class PendingMiruroOperation(
 
 interface MiruroSessionProbeAdapter {
     fun hasRetainedLiveSession(): Boolean
+    fun canProbePersistedSession(): Boolean = false
     suspend fun probeExistingSession(targetUrl: String): MiruroSessionProbeResult
     fun onBrowserDataCleared() {}
 }
@@ -68,6 +69,8 @@ class GlobalVerificationManager internal constructor(
     private val checkMutex = Mutex()
     private var inFlightCheck: CompletableDeferred<Boolean>? = null
     private var everVerifiedInLifecycle = false
+    private var sessionKnownReusable = false
+    private var legacySyncJob: kotlinx.coroutines.Job? = null
 
     private val _state = MutableStateFlow(GlobalVerificationState.UNKNOWN)
     val state: StateFlow<GlobalVerificationState> = _state.asStateFlow()
@@ -145,7 +148,7 @@ class GlobalVerificationManager internal constructor(
             _state.value = GlobalVerificationState.CHECKING_SESSION
             _isIndicatorVisible.value = true
 
-            val probeResult = if (probeAdapter.hasRetainedLiveSession()) {
+            val probeResult = if (probeAdapter.hasRetainedLiveSession() || probeAdapter.canProbePersistedSession()) {
                 probeAdapter.probeExistingSession(targetUrl)
             } else {
                 MiruroSessionProbeResult.NO_LIVE_SESSION
@@ -154,6 +157,7 @@ class GlobalVerificationManager internal constructor(
             when (probeResult) {
                 MiruroSessionProbeResult.REUSABLE -> {
                     everVerifiedInLifecycle = true
+                    sessionKnownReusable = true
                     _lastError.value = null
                     _showBrowserDialog.value = false
                     _state.value = GlobalVerificationState.VERIFICATION_COMPLETED
@@ -165,6 +169,7 @@ class GlobalVerificationManager internal constructor(
                 }
                 MiruroSessionProbeResult.CHALLENGE_REQUIRED,
                 MiruroSessionProbeResult.NO_LIVE_SESSION -> {
+                    sessionKnownReusable = false
                     val wasReady = everVerifiedInLifecycle
                     _state.value = if (wasReady) {
                         GlobalVerificationState.SESSION_EXPIRED
@@ -177,6 +182,7 @@ class GlobalVerificationManager internal constructor(
                     false
                 }
                 MiruroSessionProbeResult.FAILED -> {
+                    sessionKnownReusable = false
                     _lastError.value = "Could not check your Miruro session. Please retry."
                     _state.value = GlobalVerificationState.VERIFICATION_FAILED
                     _dialogInitialUrl.value = sanitizeTargetUrl(targetUrl)
@@ -235,24 +241,56 @@ class GlobalVerificationManager internal constructor(
     }
 
     /**
+     * Probes any live or persisted GeckoView session first, and only opens the manual
+     * verification browser dialog if the session is actually missing or challenged.
+     * Transient errors (FAILED) never force open a Cloudflare verification dialog.
+     */
+    fun requestVerificationIfNeeded(initialUrl: String = MiruroProvider.DEFAULT_BASE_URL) {
+        val sanitizedUrl = sanitizeTargetUrl(initialUrl)
+        val op = _pendingOperations.value.lastOrNull() ?: PendingMiruroOperation(
+            id = "verification_check",
+            type = MiruroOperationType.HOME,
+            label = "Miruro access"
+        )
+        scope.launch {
+            val reused = ensureSessionOrRequestVerification(op, sanitizedUrl)
+            val currentState = _state.value
+            if (!reused &&
+                (currentState == GlobalVerificationState.MANUAL_VERIFICATION_REQUIRED ||
+                    currentState == GlobalVerificationState.SESSION_EXPIRED)
+            ) {
+                requestManualVerification(sanitizedUrl)
+            }
+        }
+    }
+
+    /**
      * Retries session verification after a failure or expiration.
+     * Opens the manual browser dialog only when the probe confirms a challenge or missing session.
      */
     fun retryVerification(targetUrl: String = _dialogInitialUrl.value) {
+        val sanitizedUrl = sanitizeTargetUrl(targetUrl)
         val op = _pendingOperations.value.lastOrNull() ?: PendingMiruroOperation(
             id = "manual_retry",
             type = MiruroOperationType.HOME,
             label = "Miruro access"
         )
         scope.launch {
-            val reused = ensureSessionOrRequestVerification(op, targetUrl)
-            if (!reused && _state.value != GlobalVerificationState.VERIFICATION_FAILED) {
-                requestManualVerification(targetUrl)
+            val reused = ensureSessionOrRequestVerification(op, sanitizedUrl)
+            val currentState = _state.value
+            if (!reused &&
+                currentState != GlobalVerificationState.VERIFICATION_FAILED &&
+                (currentState == GlobalVerificationState.MANUAL_VERIFICATION_REQUIRED ||
+                    currentState == GlobalVerificationState.SESSION_EXPIRED)
+            ) {
+                requestManualVerification(sanitizedUrl)
             }
         }
     }
 
     fun onManualVerificationSucceeded() {
         everVerifiedInLifecycle = true
+        sessionKnownReusable = true
         _showBrowserDialog.value = false
         _lastError.value = null
         _state.value = GlobalVerificationState.VERIFICATION_COMPLETED
@@ -265,16 +303,24 @@ class GlobalVerificationManager internal constructor(
     fun onManualVerificationCancelled() {
         _showBrowserDialog.value = false
         if (_state.value == GlobalVerificationState.MANUAL_VERIFICATION_IN_PROGRESS) {
-            _state.value = if (everVerifiedInLifecycle) {
-                GlobalVerificationState.SESSION_EXPIRED
+            if (sessionKnownReusable && probeAdapter.hasRetainedLiveSession()) {
+                everVerifiedInLifecycle = true
+                _state.value = GlobalVerificationState.SESSION_READY
+                _lastError.value = null
+                _isIndicatorVisible.value = false
             } else {
-                GlobalVerificationState.MANUAL_VERIFICATION_REQUIRED
+                _state.value = if (everVerifiedInLifecycle) {
+                    GlobalVerificationState.SESSION_EXPIRED
+                } else {
+                    GlobalVerificationState.MANUAL_VERIFICATION_REQUIRED
+                }
+                _isIndicatorVisible.value = _pendingOperations.value.isNotEmpty()
             }
-            _isIndicatorVisible.value = _pendingOperations.value.isNotEmpty()
         }
     }
 
     fun onManualVerificationFailed(message: String?) {
+        sessionKnownReusable = false
         _showBrowserDialog.value = false
         _lastError.value = message?.takeIf { it.isNotBlank() } ?: "Verification could not be completed."
         _state.value = GlobalVerificationState.VERIFICATION_FAILED
@@ -283,6 +329,7 @@ class GlobalVerificationManager internal constructor(
 
     fun onHealthyMiruroResponse() {
         everVerifiedInLifecycle = true
+        sessionKnownReusable = true
         if (_state.value != GlobalVerificationState.SESSION_READY &&
             _state.value != GlobalVerificationState.VERIFICATION_COMPLETED
         ) {
@@ -294,6 +341,7 @@ class GlobalVerificationManager internal constructor(
 
     fun onBrowserDataCleared() {
         everVerifiedInLifecycle = false
+        sessionKnownReusable = false
         _showBrowserDialog.value = false
         _lastError.value = null
         _pendingOperations.value = emptyList()
@@ -310,6 +358,16 @@ class GlobalVerificationManager internal constructor(
         }
     }
 
+    fun bindLegacyStateFlow(legacyFlow: StateFlow<MiruroVerificationState>) {
+        legacySyncJob?.cancel()
+        syncFromLegacyState(legacyFlow.value)
+        legacySyncJob = scope.launch {
+            legacyFlow.collect { legacyState ->
+                syncFromLegacyState(legacyState)
+            }
+        }
+    }
+
     fun syncFromLegacyState(legacyState: MiruroVerificationState) {
         if (_state.value == GlobalVerificationState.CHECKING_SESSION ||
             _state.value == GlobalVerificationState.MANUAL_VERIFICATION_IN_PROGRESS
@@ -319,17 +377,42 @@ class GlobalVerificationManager internal constructor(
         when (legacyState) {
             MiruroVerificationState.VERIFIED -> {
                 everVerifiedInLifecycle = true
-                if (_state.value == GlobalVerificationState.UNKNOWN) {
+                sessionKnownReusable = true
+                if (_state.value == GlobalVerificationState.UNKNOWN ||
+                    _state.value == GlobalVerificationState.MANUAL_VERIFICATION_REQUIRED ||
+                    _state.value == GlobalVerificationState.SESSION_EXPIRED ||
+                    _state.value == GlobalVerificationState.VERIFICATION_FAILED
+                ) {
                     _state.value = GlobalVerificationState.SESSION_READY
+                    _lastError.value = null
+                    _isIndicatorVisible.value = false
+                }
+            }
+            MiruroVerificationState.CHALLENGE_DETECTED -> {
+                sessionKnownReusable = false
+                if (_state.value == GlobalVerificationState.UNKNOWN ||
+                    _state.value == GlobalVerificationState.SESSION_READY
+                ) {
+                    _state.value = if (everVerifiedInLifecycle) {
+                        GlobalVerificationState.SESSION_EXPIRED
+                    } else {
+                        GlobalVerificationState.MANUAL_VERIFICATION_REQUIRED
+                    }
+                    _isIndicatorVisible.value = true
                 }
             }
             MiruroVerificationState.SESSION_EXPIRED -> {
+                sessionKnownReusable = false
                 if (_state.value != GlobalVerificationState.VERIFICATION_COMPLETED) {
                     _state.value = GlobalVerificationState.SESSION_EXPIRED
+                    _isIndicatorVisible.value = true
                 }
             }
             MiruroVerificationState.VERIFICATION_FAILED -> {
-                if (_state.value == GlobalVerificationState.UNKNOWN) {
+                sessionKnownReusable = false
+                if (_state.value == GlobalVerificationState.UNKNOWN ||
+                    _state.value == GlobalVerificationState.SESSION_READY
+                ) {
                     _state.value = GlobalVerificationState.VERIFICATION_FAILED
                 }
             }
@@ -370,20 +453,35 @@ class GlobalVerificationManager internal constructor(
         }
 
         private fun createForContext(appContext: Context): GlobalVerificationManager {
+            val clearingFlag = java.util.concurrent.atomic.AtomicBoolean(false)
             val adapter = object : MiruroSessionProbeAdapter {
                 override fun hasRetainedLiveSession(): Boolean {
                     val mgr = MiruroGeckoManager.getInstance(appContext)
                     return mgr.hasLiveVerifiedSession()
                 }
 
+                override fun canProbePersistedSession(): Boolean = true
+
                 override suspend fun probeExistingSession(targetUrl: String): MiruroSessionProbeResult {
                     val mgr = MiruroGeckoManager.getInstance(appContext)
                     return mgr.probeExistingSessionForReuse(targetUrl)
                 }
+
+                override fun onBrowserDataCleared() {
+                    MiruroScopedCookieJar.sharedStore.clear()
+                    if (!clearingFlag.compareAndSet(false, true)) return
+                    CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+                        try {
+                            MiruroGeckoManager.getInstance(appContext).clearMiruroBrowserData()
+                        } finally {
+                            clearingFlag.set(false)
+                        }
+                    }
+                }
             }
             val manager = GlobalVerificationManager(probeAdapter = adapter)
             val geckoManager = MiruroGeckoManager.getInstance(appContext)
-            manager.syncFromLegacyState(geckoManager.verificationState.value)
+            manager.bindLegacyStateFlow(geckoManager.verificationState)
             return manager
         }
 

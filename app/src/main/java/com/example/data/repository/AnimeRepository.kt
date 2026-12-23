@@ -76,6 +76,23 @@ open class AnimeRepository(
             } else {
                 OkHttpMiruroTransport()
             }
+        },
+        userAgentProvider = {
+            this.context?.let { ctx ->
+                MiruroGeckoManager.getInstance(ctx).getResolvedUserAgent()
+            }
+        },
+        scopedMediaFetcherProvider = {
+            val ctx = this.context ?: return@MiruroProvider null
+            val net = com.example.network.AniCoreNetworkManager.getInstance(ctx)
+            val gecko = MiruroGeckoManager.getInstance(ctx)
+            // Keep Aether VPN SOCKS5 routing authoritative whenever enabled or connected; use GeckoWebExecutor
+            // only when runtime is initialized and Aether VPN is disabled.
+            if (gecko.hasInitializedRuntime() && !net.shouldBypassGeckoMediaForAether()) {
+                gecko
+            } else {
+                null
+            }
         }
     )
 
@@ -595,10 +612,18 @@ open class AnimeRepository(
 
         when (episode.source) {
             AnimeSource.MIRURO -> {
-                val stream = resolveFromProvider(resolvedMiruroProvider, episode.id)
+                val stream = try {
+                    resolveFromProvider(resolvedMiruroProvider, episode.id)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (me: com.example.data.anicli.MiruroSearchException) {
+                    throw me
+                }
                 if (stream != null) {
                     return onStreamResolved(stream)
                 }
+                // Never mask a failed Miruro stream with a sample BigBuckBunny video.
+                return null
             }
             AnimeSource.HIANIME, AnimeSource.ANI_CLI -> {
                 // Explicit HiAnime/legacy item routing remains available even if HiAnime is
@@ -637,6 +662,11 @@ open class AnimeRepository(
                         resolvedMiruroProvider.search(cand)
                     } catch (ce: CancellationException) {
                         throw ce
+                    } catch (me: com.example.data.anicli.MiruroSearchException) {
+                        if (me.kind == com.example.data.anicli.MiruroFailureKind.CLOUDFLARE_CHALLENGE) {
+                            throw me
+                        }
+                        emptyList()
                     } catch (_: Exception) {
                         emptyList()
                     }

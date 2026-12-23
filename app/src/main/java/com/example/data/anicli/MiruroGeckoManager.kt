@@ -26,9 +26,13 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoWebExecutor
 import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
+import org.mozilla.geckoview.WebRequest
 import org.mozilla.geckoview.WebRequestError
+import org.mozilla.geckoview.WebResponse
+import java.io.InputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -107,9 +111,12 @@ enum class MiruroSessionProbeResult {
  *   verified [GeckoSession]** to `https://miruro.cx/search?q=...` (and `/watch/...`) as a
  *   normal top-level browser navigation, then extracts page content via the session-scoped
  *   built-in `miruro_bridge` content script (`nativeMessagingFromContent`).
- * - **No cookie extraction, no Chrome UA spoofing, no silent `GeckoWebExecutor` fallback.**
+ * - **Scoped media transport**: Exposes `fetchMiruroMedia` / `openMiruroMediaStream` via
+ *   `GeckoWebExecutor` strictly for HTTPS `miruro.cx` / `*.miruro.cx` URLs so playlist and
+ *   subtitle fetches reuse Gecko's own persistent cookies and User-Agent without leaking
+ *   cookies to third-party CDNs or unrelated providers.
  */
-class MiruroGeckoManager private constructor(private val appContext: Context) {
+class MiruroGeckoManager private constructor(private val appContext: Context) : MiruroScopedMediaFetcher {
 
     interface BrowserDialogCallbacks {
         fun onLocationChanged(url: String)
@@ -188,6 +195,15 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
     @Volatile
     private var sawChallengeInCurrentFlow: Boolean = false
 
+    @Volatile
+    private var activeDialogHadVerifiedSession: Boolean = false
+
+    @Volatile
+    private var lastKnownUserAgent: String? = null
+
+    @Volatile
+    private var mediaExecutor: GeckoWebExecutor? = null
+
     private val requestCounter = java.util.concurrent.atomic.AtomicLong(0L)
     private val runtimeMutex = Mutex()
     private val navigationMutex = Mutex()
@@ -223,11 +239,12 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
                 )
             }
             runtime = created
+            mediaExecutor = runCatching { GeckoWebExecutor(created) }.getOrNull()
             _diagnostics.update {
                 it.copy(
                     runtimeIdentityHash = identityHash(created),
-                    executorIdentityHash = null,
-                    executorMatchesRuntime = true
+                    executorIdentityHash = identityHash(mediaExecutor),
+                    executorMatchesRuntime = mediaExecutor != null
                 )
             }
             ensureBridgeExtensionInstalled(created)
@@ -241,17 +258,133 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Returns the real GeckoView User-Agent observed from the active session or runtime default.
+     * Never returns a hardcoded desktop Chrome spoof string.
+     */
+    fun getResolvedUserAgent(): String? {
+        return lastKnownUserAgent?.takeIf { it.isNotBlank() }
+            ?: runCatching { GeckoSession.getDefaultUserAgent() }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun captureSessionUserAgent(session: GeckoSession) {
+        if (!isMainThread()) return
+        runCatching {
+            session.userAgent.accept(
+                { ua ->
+                    val clean = ua?.trim().orEmpty()
+                    if (clean.isNotBlank()) {
+                        lastKnownUserAgent = clean
+                        _diagnostics.update { it.copy(resolvedUserAgentPresent = true) }
+                    }
+                },
+                { /* ignore */ }
+            )
+        }
+    }
+
+    fun hasInitializedRuntime(): Boolean = runtime != null
+
+    /**
+     * Updates whether Aether VPN is currently routing OkHttp traffic through a separate
+     * exit IP than GeckoRuntime (which does not expose a per-runtime SOCKS5 proxy API).
+     */
+    fun updateVpnRoutingMismatchWarning(vpnConnected: Boolean) {
+        _diagnostics.update { it.copy(vpnRoutingMismatchWarning = vpnConnected) }
+    }
+
+    private fun hasPersistedGeckoProfile(): Boolean {
+        val mozillaDir = java.io.File(appContext.filesDir, "mozilla")
+        return mozillaDir.exists() && mozillaDir.isDirectory && (mozillaDir.list()?.isNotEmpty() == true)
+    }
+
+    /**
+     * Lazily opens a non-private [GeckoSession] bound to the existing persistent [GeckoRuntime]
+     * so persisted cookies on disk can be validated/reused automatically after process restarts.
+     */
+    private suspend fun tryRestoreSessionFromPersistentRuntime(): Pair<GeckoSession, Boolean>? {
+        if (runtime == null && !hasPersistedGeckoProfile()) {
+            _diagnostics.update {
+                it.copy(
+                    persistedProfileProbed = true,
+                    lastInvalidationReason = "no_persisted_profile"
+                )
+            }
+            return null
+        }
+
+        val activeRuntime = try {
+            ensureRuntime()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _diagnostics.update {
+                it.copy(
+                    persistedProfileProbed = true,
+                    lastInvalidationReason = "runtime_unavailable",
+                    lastProbeFailureKind = t.javaClass.simpleName
+                )
+            }
+            Log.w(TAG, "[Miruro] persistent runtime unavailable: ${t.message ?: t.javaClass.simpleName}")
+            return null
+        }
+
+        return withContext(Dispatchers.Main.immediate) {
+            val existing = retainedVerifiedSession ?: activeVerificationSession
+            if (existing != null && existing.isOpen) {
+                knownSessionOpen = true
+                attachSessionDelegates(existing)
+                captureSessionUserAgent(existing)
+                existing to false
+            } else {
+                val created = try {
+                    val settings = GeckoSessionSettings.Builder()
+                        .usePrivateMode(false)
+                        .build()
+                    GeckoSession(settings).also { it.open(activeRuntime) }
+                } catch (t: Throwable) {
+                    _diagnostics.update {
+                        it.copy(
+                            persistedProfileProbed = true,
+                            lastInvalidationReason = "session_open_failed",
+                            lastProbeFailureKind = t.javaClass.simpleName
+                        )
+                    }
+                    Log.w(TAG, "[Miruro] failed to open persisted GeckoSession: ${t.message}")
+                    return@withContext null
+                }
+                knownSessionOpen = true
+                attachSessionDelegates(created)
+                captureSessionUserAgent(created)
+                _diagnostics.update {
+                    it.copy(
+                        persistedProfileProbed = true,
+                        activeSessionIdentityHash = identityHash(created),
+                        activeSessionPrivateMode = created.settings.usePrivateMode,
+                        activeSessionContextId = created.settings.contextId
+                    )
+                }
+                created to true
+            }
+        }
+    }
+
     private suspend fun ensureBridgeExtensionInstalled(targetRuntime: GeckoRuntime): WebExtension? {
         bridgeExtension?.let { return it }
         return try {
-            val ext = awaitGeckoResult(
-                targetRuntime.webExtensionController.ensureBuiltIn(BRIDGE_EXTENSION_URI, BRIDGE_EXTENSION_ID)
-            )
+            val ext = withTimeoutOrNull(8_000L) {
+                awaitGeckoResult(
+                    targetRuntime.webExtensionController.ensureBuiltIn(BRIDGE_EXTENSION_URI, BRIDGE_EXTENSION_ID)
+                )
+            }
             if (ext != null) {
                 bridgeExtension = ext
                 ext.setMessageDelegate(bridgeMessageDelegate, BRIDGE_NATIVE_APP)
                 _diagnostics.update { it.copy(bridgeInstalled = true) }
                 Log.i(TAG, "Installed Miruro bridge extension ($BRIDGE_EXTENSION_ID)")
+            } else {
+                Log.w(TAG, "Timed out installing Miruro bridge extension ($BRIDGE_EXTENSION_ID)")
+                _diagnostics.update { it.copy(bridgeInstalled = false) }
             }
             ext
         } catch (ce: CancellationException) {
@@ -554,6 +687,10 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
         latestPageTitle = null
         val activeRuntime = ensureRuntime()
         val existingRetained = retainedVerifiedSession
+        val hadVerifiedBeforeOpen = existingRetained != null &&
+            existingRetained.isOpen &&
+            (existingRetained === verifiedSessionIdentityRef || verificationState.value == MiruroVerificationState.VERIFIED)
+        activeDialogHadVerifiedSession = hadVerifiedBeforeOpen
         val session = if (existingRetained != null && existingRetained.isOpen) {
             existingRetained
         } else {
@@ -564,12 +701,13 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
         }
         knownSessionOpen = true
         attachSessionDelegates(session)
+        captureSessionUserAgent(session)
         activeVerificationSession = session
         _diagnostics.update {
             it.copy(
                 runtimeIdentityHash = identityHash(activeRuntime),
-                executorIdentityHash = null,
-                executorMatchesRuntime = true,
+                executorIdentityHash = identityHash(mediaExecutor),
+                executorMatchesRuntime = mediaExecutor != null,
                 activeSessionIdentityHash = identityHash(session),
                 activeSessionPrivateMode = session.settings.usePrivateMode,
                 activeSessionContextId = session.settings.contextId
@@ -579,9 +717,10 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
             TAG,
             "Opened verification GeckoSession (session=${identityHash(session)}, " +
                 "runtime=${identityHash(activeRuntime)}, private=${session.settings.usePrivateMode}, " +
-                "contextId=${session.settings.contextId ?: "default"}, bridgeInstalled=${bridgeExtension != null})"
+                "contextId=${session.settings.contextId ?: "default"}, bridgeInstalled=${bridgeExtension != null}, " +
+                "hadVerifiedBeforeOpen=$hadVerifiedBeforeOpen)"
         )
-        verificationController.onDialogOpened()
+        verificationController.onDialogOpened(preserveVerified = hadVerifiedBeforeOpen)
         session
     }
 
@@ -618,10 +757,21 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
      */
     fun releaseVerificationSession(session: GeckoSession?) {
         dialogCallbacks = null
+        val hadVerifiedBefore = activeDialogHadVerifiedSession
+        activeDialogHadVerifiedSession = false
         if (session == null) return
-        if (verificationState.value == MiruroVerificationState.VERIFIED) {
+        val isVerifiedNow = verificationState.value == MiruroVerificationState.VERIFIED
+        val matchesVerifiedRef = session === verifiedSessionIdentityRef
+        val shouldPreserve = isVerifiedNow ||
+            (matchesVerifiedRef && !sawChallengeInCurrentFlow) ||
+            (hadVerifiedBefore && session === retainedVerifiedSession && !sawChallengeInCurrentFlow)
+        if (shouldPreserve) {
             retainedVerifiedSession = session
+            verifiedSessionIdentityRef = session
             activeVerificationSession = null
+            if (!isVerifiedNow) {
+                verificationController.onDialogDismissed(hasValidSession = true)
+            }
             Log.i(TAG, "Retained verified GeckoSession (session=${identityHash(session)})")
             return
         }
@@ -856,6 +1006,7 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
     suspend fun probeExistingSessionForReuse(
         targetUrl: String = MiruroProvider.DEFAULT_BASE_URL
     ): MiruroSessionProbeResult {
+        var createdTempSession = false
         val candidate = withContext(Dispatchers.Main.immediate) {
             val session = retainedVerifiedSession ?: activeVerificationSession
             val open = session?.isOpen == true
@@ -866,25 +1017,41 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
                 null
             } else {
                 attachSessionDelegates(session)
+                captureSessionUserAgent(session)
                 session
             }
-        } ?: return MiruroSessionProbeResult.NO_LIVE_SESSION
+        } ?: run {
+            // No in-memory session yet (e.g. cold start after process restart).
+            // Attempt to probe the existing persistent GeckoRuntime profile before reporting NO_LIVE_SESSION.
+            val restored = tryRestoreSessionFromPersistentRuntime()
+                ?: return MiruroSessionProbeResult.NO_LIVE_SESSION
+            createdTempSession = restored.second
+            withContext(Dispatchers.Main.immediate) {
+                retainedVerifiedSession = restored.first
+            }
+            restored.first
+        }
 
         // Check live page state first if the bridge is already connected on a Miruro page.
         val currentUrl = latestPageUrl
-        if (isMiruroHttpsUrl(currentUrl) && activeBridgePort != null) {
+        if (!createdTempSession && isMiruroHttpsUrl(currentUrl) && activeBridgePort != null) {
             val inspection = requestPageInspection(timeoutMs = 2_000L)
             if (inspection != null) {
                 if (inspection.isChallenge || MiruroChallengeDetector.isChallengeUrl(inspection.url) ||
                     MiruroChallengeDetector.isChallengePageTitle(inspection.title)
                 ) {
+                    _diagnostics.update { it.copy(lastInvalidationReason = "cloudflare_challenge") }
                     withContext(Dispatchers.Main.immediate) {
                         verificationController.onChallengeDetected()
                     }
                     return MiruroSessionProbeResult.CHALLENGE_REQUIRED
                 }
-                if (isMiruroHttpsUrl(inspection.url) && candidate === retainedVerifiedSession) {
+                if (isMiruroHttpsUrl(inspection.url) &&
+                    (candidate === retainedVerifiedSession || candidate === activeVerificationSession)
+                ) {
                     withContext(Dispatchers.Main.immediate) {
+                        verifiedSessionIdentityRef = candidate
+                        retainedVerifiedSession = candidate
                         verificationController.onVerificationProbeSucceeded()
                     }
                     return MiruroSessionProbeResult.REUSABLE
@@ -892,30 +1059,95 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
             }
         }
 
-        // Otherwise, perform a single lightweight check against the exact retained session.
+        // Otherwise, perform a single lightweight check against the exact retained/restored session.
         return try {
             val safeTarget = if (isAllowedMiruroBridgeUrl(targetUrl)) targetUrl else MiruroProvider.DEFAULT_BASE_URL
             val response = navigateAndExtractPage(url = safeTarget, timeoutMs = 12_000L)
-            val isChallenge = response.httpCode == 403 ||
-                MiruroChallengeDetector.isChallengeResponse(response.httpCode, response.headers, response.body)
+            val isChallenge = MiruroChallengeDetector.isChallengeResponse(
+                response.httpCode,
+                response.headers,
+                response.body
+            )
             if (isChallenge) {
+                _diagnostics.update {
+                    it.copy(
+                        persistedProfileProbed = true,
+                        restoredFromPersistedProfile = false,
+                        lastInvalidationReason = "cloudflare_challenge",
+                        lastProbeFailureKind = MiruroFailureKind.CLOUDFLARE_CHALLENGE.name
+                    )
+                }
+                if (createdTempSession) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (retainedVerifiedSession === candidate) retainedVerifiedSession = null
+                        closeSessionQuietly(candidate)
+                    }
+                }
                 withContext(Dispatchers.Main.immediate) {
                     verificationController.onChallengeDetected()
                 }
                 MiruroSessionProbeResult.CHALLENGE_REQUIRED
             } else if (response.httpCode in 200..299) {
+                _diagnostics.update {
+                    it.copy(
+                        persistedProfileProbed = true,
+                        restoredFromPersistedProfile = createdTempSession || it.restoredFromPersistedProfile,
+                        lastInvalidationReason = null,
+                        lastProbeFailureKind = null
+                    )
+                }
                 withContext(Dispatchers.Main.immediate) {
                     verifiedSessionIdentityRef = candidate
                     retainedVerifiedSession = candidate
                     verificationController.onVerificationProbeSucceeded()
                 }
+                Log.i(
+                    TAG,
+                    "[Miruro] probe=REUSABLE restoredFromPersistedProfile=$createdTempSession " +
+                        "session=${identityHash(candidate)} uaPresent=${getResolvedUserAgent() != null}"
+                )
                 MiruroSessionProbeResult.REUSABLE
             } else {
+                // Non-challenge HTTP error (e.g. 404/5xx) must NOT trigger manual Cloudflare verification.
+                _diagnostics.update {
+                    it.copy(
+                        persistedProfileProbed = true,
+                        lastProbeFailureKind = "HTTP_${response.httpCode}"
+                    )
+                }
+                if (createdTempSession) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (retainedVerifiedSession === candidate) retainedVerifiedSession = null
+                        closeSessionQuietly(candidate)
+                    }
+                }
+                verificationController.onTransientProbeFailure(
+                    "Miruro returned HTTP ${response.httpCode} during session check. Please retry."
+                )
                 MiruroSessionProbeResult.FAILED
             }
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            val kind = when (t) {
+                is SocketTimeoutException -> MiruroFailureKind.TIMEOUT.name
+                else -> MiruroFailureKind.NETWORK_ERROR.name
+            }
+            _diagnostics.update {
+                it.copy(
+                    persistedProfileProbed = true,
+                    lastProbeFailureKind = kind
+                )
+            }
+            if (createdTempSession) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (retainedVerifiedSession === candidate) retainedVerifiedSession = null
+                    closeSessionQuietly(candidate)
+                }
+            }
+            verificationController.onTransientProbeFailure(
+                t.message ?: "Temporary browser error while checking Miruro session."
+            )
             MiruroSessionProbeResult.FAILED
         }
     }
@@ -938,8 +1170,29 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
         // GeckoSession.isOpen() and delegate setters are @UiThread and assert main thread.
         // Combine the live session check, delegate attachment, and loadUri() into one Main hop
         // so callers on Dispatchers.IO never invoke GeckoSession.isOpen() on a worker thread.
-        val session = withContext(Dispatchers.Main.immediate) {
+        val existingCandidate = withContext(Dispatchers.Main.immediate) {
             val candidate = retainedVerifiedSession ?: activeVerificationSession
+            val sessionOpen = candidate?.isOpen == true
+            knownSessionOpen = sessionOpen
+            if (candidate != null && sessionOpen) candidate else null
+        }
+
+        var restoredNewSession = false
+        val sessionToUse = existingCandidate ?: run {
+            val restored = tryRestoreSessionFromPersistentRuntime()
+            if (restored != null) {
+                restoredNewSession = restored.second
+                withContext(Dispatchers.Main.immediate) {
+                    retainedVerifiedSession = restored.first
+                }
+                restored.first
+            } else {
+                null
+            }
+        }
+
+        val session = withContext(Dispatchers.Main.immediate) {
+            val candidate = sessionToUse
             val sessionExists = candidate != null
             val sessionOpen = candidate?.isOpen == true
             knownSessionOpen = sessionOpen
@@ -950,19 +1203,24 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
                     "thread=${Thread.currentThread().name} isMain=${isMainThread()} " +
                     "state=${verificationState.value} session=${identityHash(candidate)} " +
                     "sessionExists=$sessionExists sessionOpen=$sessionOpen " +
-                    "verifiedSessionMatch=$verifiedMatch requestedUrl=$url"
+                    "verifiedSessionMatch=$verifiedMatch restored=$restoredNewSession " +
+                    "requestedUrl=${MiruroDiagnosticsSanitizer.sanitizeUrl(url)}"
             )
 
             if (candidate == null || !sessionOpen) {
-                // Never keep a stale VERIFIED status detached from a live GeckoSession.
+                // Only clear refs when runtime genuinely cannot provide a session.
                 verifiedSessionIdentityRef = null
                 retainedVerifiedSession = null
+                _diagnostics.update {
+                    it.copy(lastInvalidationReason = it.lastInvalidationReason ?: "no_live_session")
+                }
                 verificationController.onChallengeDetected()
                 return@withContext null
             }
 
             ensureRuntime()
             attachSessionDelegates(candidate)
+            captureSessionUserAgent(candidate)
             activeNavigationStarted = false
             activeNavigationWaiter = loadWaiter
             latestLoadErrorMessage = null
@@ -1014,7 +1272,15 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
         val titleAfterLoad = latestPageTitle
 
         if (MiruroChallengeDetector.isChallengePageTitle(titleAfterLoad)) {
+            _diagnostics.update { it.copy(lastInvalidationReason = "cloudflare_challenge") }
             updateDiagnosticsForResult(finalUrl, 403, "text/html", isChallenge = true, requestedUrl = url)
+            verificationController.onChallengeDetected()
+            if (restoredNewSession) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (retainedVerifiedSession === session) retainedVerifiedSession = null
+                    closeSessionQuietly(session)
+                }
+            }
             return@withLock MiruroHttpResponse(
                 httpCode = 403,
                 finalUrl = finalUrl,
@@ -1067,7 +1333,15 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
             lastExtraction = extraction
 
             if (extraction.isChallenge) {
+                _diagnostics.update { it.copy(lastInvalidationReason = "cloudflare_challenge") }
                 updateDiagnosticsForResult(extraction.url.ifBlank { finalUrl }, 403, "text/html", true, url)
+                verificationController.onChallengeDetected()
+                if (restoredNewSession) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (retainedVerifiedSession === session) retainedVerifiedSession = null
+                        closeSessionQuietly(session)
+                    }
+                }
                 return@withLock MiruroHttpResponse(
                     httpCode = 403,
                     finalUrl = extraction.url.ifBlank { finalUrl },
@@ -1111,11 +1385,28 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
         val finalExtraction = lastExtraction
             ?: throw IOException("Could not extract Miruro page content from GeckoSession.")
         val response = buildResponseFromExtraction(finalExtraction, fallbackUrl = url)
+        if (response.httpCode in 200..299) {
+            withContext(Dispatchers.Main.immediate) {
+                retainedVerifiedSession = session
+                verifiedSessionIdentityRef = session
+                if (restoredNewSession) {
+                    _diagnostics.update {
+                        it.copy(
+                            persistedProfileProbed = true,
+                            restoredFromPersistedProfile = true,
+                            lastInvalidationReason = null,
+                            lastProbeFailureKind = null
+                        )
+                    }
+                }
+                verificationController.onVerifiedResponseReceived()
+            }
+        }
         updateDiagnosticsForResult(
             finalUrl = response.finalUrl,
             httpCode = response.httpCode,
             contentType = response.contentType,
-            isChallenge = response.httpCode == 403,
+            isChallenge = MiruroChallengeDetector.isChallengeResponse(response.httpCode, response.headers, response.body),
             requestedUrl = url
         )
         Log.i(
@@ -1123,7 +1414,9 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
             "[Miruro] req=$reqId operation=extractResults route=GECKO_SESSION " +
                 "thread=${Thread.currentThread().name} isMain=${isMainThread()} " +
                 "navigationCompleted=true status=${response.httpCode} " +
-                "finalUrl=${response.finalUrl} verifiedSessionMatch=${session === verifiedSessionIdentityRef} " +
+                "finalUrl=${MiruroDiagnosticsSanitizer.sanitizeUrl(response.finalUrl)} " +
+                "verifiedSessionMatch=${session === verifiedSessionIdentityRef} " +
+                "restored=$restoredNewSession " +
                 "bridgeSessionMatch=${activeBridgePort?.sender?.session === session} " +
                 "hasItems=${finalExtraction.hasItemsMarker} domItems=${finalExtraction.domItems.size}"
         )
@@ -1248,6 +1541,9 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
             awaitGeckoResult(
                 activeRuntime.storageController.clearDataFromBaseDomain(MIRURO_BASE_DOMAIN, flags)
             )
+            MiruroScopedCookieJar.sharedStore.clear()
+            lastKnownUserAgent = null
+            activeDialogHadVerifiedSession = false
             verificationController.onBrowserDataCleared()
             _diagnostics.update {
                 it.copy(
@@ -1257,7 +1553,12 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
                     browserPageState = MiruroBrowserPageState.IDLE,
                     bridgeConnected = false,
                     lastProbeHttpCode = null,
-                    lastProbeWasChallenge = null
+                    lastProbeWasChallenge = null,
+                    persistedProfileProbed = false,
+                    restoredFromPersistedProfile = false,
+                    lastInvalidationReason = "browser_data_cleared",
+                    lastProbeFailureKind = null,
+                    resolvedUserAgentPresent = false
                 )
             }
             _statusMessage.value = "Miruro browser data cleared."
@@ -1311,6 +1612,114 @@ class MiruroGeckoManager private constructor(private val appContext: Context) {
         override fun onVerifiedResponseReceived() {
             verificationController.onVerifiedResponseReceived()
         }
+    }
+
+    data class ScopedStreamResponse(
+        val httpCode: Int,
+        val finalUrl: String,
+        val contentType: String?,
+        val headers: Map<String, String>,
+        val bodyStream: InputStream?,
+        val closeAction: () -> Unit
+    ) : AutoCloseable {
+        override fun close() {
+            runCatching { bodyStream?.close() }
+            runCatching { closeAction() }
+        }
+    }
+
+    /**
+     * Fetches a same-site HTTPS `miruro.cx` / `*.miruro.cx` resource (playlist, subtitle, proxy endpoint)
+     * through [GeckoWebExecutor] bound to the shared [GeckoRuntime].
+     *
+     * Cookies (including `HttpOnly` clearance cookies), domain/path/`Secure`/expiration enforcement,
+     * `Set-Cookie` updates, and native Gecko User-Agent are handled strictly inside GeckoView.
+     * Non-Miruro destinations are rejected unconditionally so cookies never leave Miruro.
+     */
+    override suspend fun fetch(
+        url: String,
+        headers: Map<String, String>,
+        timeoutMs: Long
+    ): MiruroHttpResponse = withContext(Dispatchers.IO) {
+        if (!MiruroHostPolicy.isMiruroHttpsUrl(url)) {
+            throw SecurityException("Blocked scoped Gecko media fetch for non-Miruro URL.")
+        }
+        val streamResp = openMiruroMediaStream(url = url, headers = headers, timeoutMs = timeoutMs)
+        streamResp.use { resp ->
+            val bodyText = resp.bodyStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            MiruroHttpResponse(
+                httpCode = resp.httpCode,
+                finalUrl = resp.finalUrl,
+                contentType = resp.contentType,
+                headers = resp.headers,
+                body = bodyText
+            )
+        }
+    }
+
+    /**
+     * Opens a streaming [WebResponse] strictly for HTTPS `miruro.cx` / `*.miruro.cx` URLs
+     * via the shared [GeckoRuntime]'s [GeckoWebExecutor]. Used by Media3/ExoPlayer and [fetch].
+     */
+    suspend fun openMiruroMediaStream(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Long = MiruroHttpTransport.DEFAULT_TIMEOUT_MS
+    ): ScopedStreamResponse {
+        if (!MiruroHostPolicy.isMiruroHttpsUrl(url)) {
+            throw SecurityException("Blocked scoped Gecko media stream for non-Miruro URL.")
+        }
+        val activeRuntime = ensureRuntime()
+        val executor = mediaExecutor ?: withContext(Dispatchers.Main.immediate) {
+            GeckoWebExecutor(activeRuntime).also { mediaExecutor = it }
+        }
+        val builder = WebRequest.Builder(url)
+            .method("GET")
+            .cacheMode(WebRequest.CACHE_MODE_DEFAULT)
+
+        // Forward only legitimate non-credential headers; Gecko supplies authoritative UA & cookies.
+        headers.forEach { (rawKey, rawValue) ->
+            val k = rawKey.trim()
+            val v = rawValue.trim()
+            if (k.isBlank() || v.isBlank()) return@forEach
+            val lk = k.lowercase()
+            if (lk == "user-agent" || lk == "cookie" || lk == "host" || lk == "content-length") {
+                return@forEach
+            }
+            builder.addHeader(k, v)
+        }
+
+        val webResp: WebResponse = withTimeoutOrNull(timeoutMs) {
+            awaitGeckoResult(executor.fetch(builder.build(), GeckoWebExecutor.FETCH_FLAGS_NONE))
+        } ?: throw SocketTimeoutException(
+            "Timed out fetching Miruro media via browser session (${MiruroDiagnosticsSanitizer.sanitizeHost(url)})"
+        )
+
+        val respHeaders = LinkedHashMap<String, String>()
+        webResp.headers.forEach { (k, v) ->
+            if (!k.equals("set-cookie", ignoreCase = true) && !k.equals("cookie", ignoreCase = true)) {
+                respHeaders[k] = v
+            }
+        }
+        val contentType = respHeaders.entries
+            .firstOrNull { it.key.equals("content-type", ignoreCase = true) }
+            ?.value
+
+        Log.d(
+            TAG,
+            "[Miruro] scopedMediaFetch host=${MiruroDiagnosticsSanitizer.sanitizeHost(url)} " +
+                "path=${MiruroDiagnosticsSanitizer.sanitizeUrl(url)} status=${webResp.statusCode} " +
+                "redirected=${webResp.redirected} browserCookies=true ${MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)}"
+        )
+
+        return ScopedStreamResponse(
+            httpCode = webResp.statusCode,
+            finalUrl = webResp.uri.ifBlank { url },
+            contentType = contentType,
+            headers = respHeaders,
+            bodyStream = webResp.body,
+            closeAction = { /* GeckoWebExecutor closes stream with body */ }
+        )
     }
 
     private suspend fun <T> awaitGeckoResult(result: GeckoResult<T>): T {

@@ -274,6 +274,19 @@ class SearchViewModel(
         }
     }
 
+    /**
+     * Clears the local dialog flag when handing off to the global verification host
+     * without marking the user as having cancelled or suppressing future prompts.
+     */
+    fun dismissLocalVerificationPromptForGlobalHost() {
+        _uiState.update { state ->
+            state.copy(
+                showVerificationDialog = false,
+                pendingVerificationQuery = null
+            )
+        }
+    }
+
     fun onQueryChanged(newQuery: String) {
         savedStateHandle[KEY_INPUT_QUERY] = newQuery
         _uiState.update { it.copy(inputQuery = newQuery) }

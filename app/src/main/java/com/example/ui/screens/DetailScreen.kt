@@ -935,7 +935,7 @@ fun DetailScreen(
                             )
                             if (detailNeedsVerification) {
                                 TextButton(
-                                    onClick = { globalVerificationManager.requestManualVerification() },
+                                    onClick = { globalVerificationManager.requestVerificationIfNeeded() },
                                     modifier = Modifier.testTag("detail_verify_miruro_button")
                                 ) {
                                     Text("Verify")

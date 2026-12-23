@@ -18,13 +18,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -51,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.example.data.anicli.GlobalVerificationState
 import com.example.ui.components.design.aniCoreGlass
 import com.example.ui.theme.AniCliGreen
@@ -69,6 +76,8 @@ object FloatingOverlayLayout {
     val BottomMarginNoBar: Dp = 18.dp
     val StackSpacing: Dp = 10.dp
     val VerificationMaxWidth: Dp = 320.dp
+    const val OverlayZIndex: Float = 10f
+    const val VerificationZIndex: Float = 1f
 }
 
 @Composable
@@ -79,7 +88,14 @@ fun FloatingStatusOverlayStack(
 ) {
     Column(
         modifier = modifier
-            .navigationBarsPadding()
+            .zIndex(FloatingOverlayLayout.OverlayZIndex)
+            .windowInsetsPadding(
+                WindowInsets.navigationBars.union(
+                    WindowInsets.displayCutout.only(
+                        WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+                    )
+                )
+            )
             .imePadding()
             .padding(
                 start = FloatingOverlayLayout.StartMargin,
@@ -117,7 +133,7 @@ fun GlobalMiruroVerificationIndicator(
         visible = shouldShow,
         enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
         exit = fadeOut(tween(180)) + slideOutVertically { it / 2 },
-        modifier = modifier
+        modifier = modifier.zIndex(FloatingOverlayLayout.VerificationZIndex)
     ) {
         val glass = LocalGlassPalette.current
         val (accentColor, message, clickableAction) = when (state) {

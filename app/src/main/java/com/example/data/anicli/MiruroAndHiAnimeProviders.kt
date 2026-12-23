@@ -7,6 +7,7 @@ import com.example.data.models.AnimeSource
 import com.example.data.models.AudioVariantOption
 import com.example.data.models.EpisodeItem
 import com.example.data.models.PlaybackStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -144,7 +145,9 @@ class MiruroProvider(
         .build(),
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val hlsHelperProvider: () -> AniCliService = { AniCliService(clientProvider = clientProvider) },
-    private val transportProvider: (() -> MiruroHttpTransport)? = null
+    private val transportProvider: (() -> MiruroHttpTransport)? = null,
+    private val userAgentProvider: () -> String? = { null },
+    private val scopedMediaFetcherProvider: () -> MiruroScopedMediaFetcher? = { null }
 ) : AnimeProvider {
 
     private val httpClient: OkHttpClient get() = clientProvider?.invoke() ?: client
@@ -166,6 +169,10 @@ class MiruroProvider(
 
     @Volatile
     var lastSearchDiagnostics: MiruroSearchDiagnostics? = null
+        private set
+
+    @Volatile
+    var lastStreamResolutionError: MiruroSearchException? = null
         private set
 
     private data class CachedEpisodes(
@@ -385,6 +392,14 @@ class MiruroProvider(
         }.getOrElse { error ->
             if (error is CloudflareBlockedException) {
                 Log.w(TAG, "Miruro getEpisodes blocked by Cloudflare challenge: ${error.message}")
+                throw MiruroSearchException(
+                    kind = MiruroFailureKind.CLOUDFLARE_CHALLENGE,
+                    message = error.message ?: "Miruro requires browser verification.",
+                    httpCode = 403,
+                    cause = error
+                )
+            } else if (error is MiruroSearchException && error.kind == MiruroFailureKind.CLOUDFLARE_CHALLENGE) {
+                throw error
             } else {
                 Log.e(TAG, "Miruro getEpisodes failed safely: ${error.message}", error)
             }
@@ -396,7 +411,24 @@ class MiruroProvider(
         val showId = extractShowId(animeId)
         if (showId.isBlank()) return@withContext null
         val url = "${baseUrl.trimEnd('/')}/watch/$showId/x?ep=1"
-        val html = runCatching { fetchPage(url) }.getOrNull().orEmpty()
+        val html = try {
+            fetchPage(url)
+        } catch (ce: CloudflareBlockedException) {
+            Log.w(TAG, "Miruro getSubjectDetails blocked by Cloudflare challenge: ${ce.message}")
+            throw MiruroSearchException(
+                kind = MiruroFailureKind.CLOUDFLARE_CHALLENGE,
+                message = ce.message ?: "Miruro requires browser verification.",
+                httpCode = 403,
+                cause = ce
+            )
+        } catch (me: MiruroSearchException) {
+            if (me.kind == MiruroFailureKind.CLOUDFLARE_CHALLENGE) throw me
+            Log.w(TAG, "Miruro getSubjectDetails failed safely: ${me.message}")
+            ""
+        } catch (e: Exception) {
+            Log.w(TAG, "Miruro getSubjectDetails failed safely: ${e.message}")
+            ""
+        }
         val eps = if (html.isNotBlank()) {
             parseEpisodesResponse(html, animeId).also { parsed ->
                 if (parsed.isNotEmpty()) {
@@ -520,12 +552,15 @@ class MiruroProvider(
         val parsedRef = parseEpisodeId(episodeId) ?: return@withContext null
         val (showId, epNo) = parsedRef
         val activeStreamClient = streamClient ?: httpClient
+        val scopedFetcher = scopedMediaFetcherProvider()
+        val sessionUa = runCatching { userAgentProvider() }.getOrNull()?.takeIf { it.isNotBlank() }
+        lastStreamResolutionError = null
 
-        runCatching {
-            val url = "${baseUrl.trimEnd('/')}/watch/$showId/x?ep=$epNo"
-            val html = fetchPage(url)
-            val parsedTracks = parseMediaTracks(html)
-            if (parsedTracks.isEmpty()) return@runCatching null
+        try {
+            val pageUrl = "${baseUrl.trimEnd('/')}/watch/$showId/x?ep=$epNo"
+            val html = fetchPage(pageUrl)
+            val parsedTracks = parseMediaTracks(html, pageUrl)
+            if (parsedTracks.isEmpty()) return@withContext null
 
             val availableModes = LinkedHashSet<String>()
             if (parsedTracks.any { it.trackKind == "ssub" || it.trackKind == "sub" }) {
@@ -552,25 +587,119 @@ class MiruroProvider(
             )
 
             val candidates = mutableListOf<CandidateResolution>()
+            var challengeEncountered: MiruroSearchException? = null
+            var lastPlaylistFailure: MiruroSearchException? = null
+
             for (kind in wantedKinds) {
                 val trackBlock = parsedTracks.firstOrNull { it.trackKind == kind } ?: continue
                 for (server in trackBlock.servers) {
-                    val headers = linkedMapOf<String, String>()
-                    headers["User-Agent"] = USER_AGENT
-                    if (server.referer.isNotBlank()) headers["Referer"] = server.referer
-                    if (server.origin.isNotBlank()) headers["Origin"] = server.origin
+                    val resolvedSubtitles = server.subtitles.mapNotNull { sub ->
+                        val resolvedSubUrl = MiruroUrlResolver.resolveMediaUrl(
+                            rawUrl = sub.url,
+                            baseUrl = pageUrl,
+                            fallbackReferer = server.referer
+                        ) ?: return@mapNotNull null
+                        sub.copy(url = resolvedSubUrl)
+                    }
 
                     for (mediaStream in server.streams) {
-                        val streamUrl = mediaStream.url.trim()
-                        if (streamUrl.isBlank()) continue
+                        val streamUrl = MiruroUrlResolver.resolveMediaUrl(
+                            rawUrl = mediaStream.url,
+                            baseUrl = pageUrl,
+                            fallbackReferer = server.referer
+                        ) ?: continue
+
+                        val headers = MiruroHeaderPolicy.buildMediaHeaders(
+                            targetUrl = streamUrl,
+                            referer = server.referer,
+                            origin = server.origin,
+                            baseUrl = pageUrl,
+                            sessionUserAgent = sessionUa ?: USER_AGENT
+                        )
                         val isHls = mediaStream.format.contains("hls", ignoreCase = true) ||
                             streamUrl.contains(".m3u8", ignoreCase = true)
 
                         if (isHls) {
-                            val playlistText = runCatching {
-                                fetchRawWithHeaders(activeStreamClient, streamUrl, headers)
-                            }.getOrNull() ?: continue
-                            if (!playlistText.contains("#EXTM3U")) continue
+                            val isMiruroHost = MiruroHostPolicy.isMiruroHttpsUrl(streamUrl)
+                            val useBrowserScoped = isMiruroHost && scopedFetcher != null
+                            val playlistText = try {
+                                if (useBrowserScoped && scopedFetcher != null) {
+                                    val resp = scopedFetcher.fetch(streamUrl, headers)
+                                    val looksChallenge = MiruroChallengeDetector.isChallengeResponse(
+                                        httpCode = resp.httpCode,
+                                        headers = resp.headers,
+                                        body = resp.body
+                                    )
+                                    if (looksChallenge) {
+                                        val ex = MiruroSearchException(
+                                            kind = MiruroFailureKind.CLOUDFLARE_CHALLENGE,
+                                            message = "Miruro stream playlist requires browser verification.",
+                                            httpCode = resp.httpCode
+                                        )
+                                        challengeEncountered = ex
+                                        safeLog(
+                                            Log.WARN,
+                                            "Miruro playlist challenge url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
+                                                "status=${resp.httpCode} browserBacked=true " +
+                                                MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                                        )
+                                        continue
+                                    }
+                                    if (resp.httpCode !in 200..299) {
+                                        lastPlaylistFailure = MiruroSearchException(
+                                            kind = MiruroFailureKind.HTTP_ERROR,
+                                            message = "Miruro stream playlist failed (HTTP ${resp.httpCode}).",
+                                            httpCode = resp.httpCode
+                                        )
+                                        safeLog(
+                                            Log.WARN,
+                                            "Miruro playlist error url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
+                                                "status=${resp.httpCode} browserBacked=true " +
+                                                MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                                        )
+                                        continue
+                                    }
+                                    resp.body
+                                } else {
+                                    fetchRawWithHeaders(activeStreamClient, streamUrl, headers)
+                                }
+                            } catch (cf: CloudflareBlockedException) {
+                                val ex = MiruroSearchException(
+                                    kind = MiruroFailureKind.CLOUDFLARE_CHALLENGE,
+                                    message = cf.message ?: "Miruro stream playlist requires browser verification.",
+                                    httpCode = 403,
+                                    cause = cf
+                                )
+                                challengeEncountered = ex
+                                safeLog(
+                                    Log.WARN,
+                                    "Miruro playlist Cloudflare block url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
+                                        "browserBacked=$useBrowserScoped " +
+                                        MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                                )
+                                continue
+                            } catch (e: Exception) {
+                                lastPlaylistFailure = MiruroSearchException(
+                                    kind = if (e is SocketTimeoutException) MiruroFailureKind.TIMEOUT else MiruroFailureKind.NETWORK_ERROR,
+                                    message = "Failed to fetch Miruro playlist: ${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty())}",
+                                    cause = e
+                                )
+                                safeLog(
+                                    Log.WARN,
+                                    "Miruro playlist fetch failed url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
+                                        "browserBacked=$useBrowserScoped error=${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty())} " +
+                                        MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                                )
+                                continue
+                            }
+                            if (!playlistText.contains("#EXTM3U")) {
+                                safeLog(
+                                    Log.WARN,
+                                    "Miruro playlist non-M3U url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
+                                        "browserBacked=$useBrowserScoped"
+                                )
+                                continue
+                            }
 
                             val variants = hlsHelper.parseMasterPlaylistVariants(streamUrl, playlistText)
                             val audioTracks = hlsHelper.parseMasterPlaylistAudioTracks(streamUrl, playlistText)
@@ -596,7 +725,7 @@ class MiruroProvider(
                                         url = chosenUrl,
                                         quality = chosenQuality,
                                         headers = headers,
-                                        subtitles = server.subtitles,
+                                        subtitles = resolvedSubtitles,
                                         availableAudioVariants = audioVariants,
                                         selectedAudioVariant = selectedVariant,
                                         hasSeparateAudioTracks = audioTracks.isNotEmpty()
@@ -620,7 +749,7 @@ class MiruroProvider(
                                         url = streamUrl,
                                         quality = qualityLabel,
                                         headers = headers,
-                                        subtitles = server.subtitles,
+                                        subtitles = resolvedSubtitles,
                                         availableAudioVariants = audioVariants,
                                         selectedAudioVariant = selectedVariant,
                                         hasSeparateAudioTracks = false
@@ -635,7 +764,16 @@ class MiruroProvider(
                 if (candidates.isNotEmpty()) break
             }
 
-            if (candidates.isEmpty()) return@runCatching null
+            if (candidates.isEmpty()) {
+                val fatal = challengeEncountered ?: lastPlaylistFailure
+                if (fatal != null) {
+                    lastStreamResolutionError = fatal
+                    if (fatal.kind == MiruroFailureKind.CLOUDFLARE_CHALLENGE) {
+                        throw fatal
+                    }
+                }
+                return@withContext null
+            }
 
             // Prefer highest resolution; tie-break by preferring streams that carry subtitles
             // (matching upstream ani-cli v5.2 select_quality behavior).
@@ -645,12 +783,32 @@ class MiruroProvider(
             ).first()
 
             best.stream
-        }.getOrElse { error ->
-            if (error is CloudflareBlockedException) {
-                Log.w(TAG, "Miruro resolveStream blocked by Cloudflare challenge: ${error.message}")
-            } else {
-                Log.e(TAG, "Miruro resolveStream failed safely: ${error.message}", error)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (cf: CloudflareBlockedException) {
+            val ex = MiruroSearchException(
+                kind = MiruroFailureKind.CLOUDFLARE_CHALLENGE,
+                message = cf.message ?: "Miruro requires browser verification before playing this episode.",
+                httpCode = 403,
+                cause = cf
+            )
+            lastStreamResolutionError = ex
+            safeLog(Log.WARN, "Miruro resolveStream blocked by Cloudflare challenge.")
+            throw ex
+        } catch (me: MiruroSearchException) {
+            lastStreamResolutionError = me
+            if (me.kind == MiruroFailureKind.CLOUDFLARE_CHALLENGE) {
+                throw me
             }
+            safeLog(Log.WARN, "Miruro resolveStream failed kind=${me.kind} status=${me.httpCode}")
+            null
+        } catch (error: Exception) {
+            lastStreamResolutionError = MiruroSearchException(
+                kind = if (error is SocketTimeoutException) MiruroFailureKind.TIMEOUT else MiruroFailureKind.NETWORK_ERROR,
+                message = "Miruro stream resolution failed: ${MiruroDiagnosticsSanitizer.sanitizeText(error.message.orEmpty())}",
+                cause = error
+            )
+            safeLog(Log.ERROR, "Miruro resolveStream failed safely: ${MiruroDiagnosticsSanitizer.sanitizeText(error.message.orEmpty())}", error)
             null
         }
     }
@@ -880,15 +1038,19 @@ class MiruroProvider(
         val servers: List<ParsedMiruroServer>
     )
 
-    internal fun parseMediaTracks(html: String): List<ParsedMiruroTrack> {
+    internal fun parseMediaTracks(
+        html: String,
+        pageBaseUrl: String = baseUrl
+    ): List<ParsedMiruroTrack> {
         val tracksMarker = if (html.contains("tracks:[")) "tracks:[" else if (html.contains("\"tracks\":[")) "\"tracks\":[" else return emptyList()
         val hoistedPrefix = html.substringBefore(tracksMarker)
-        val tracksRegion = html.substringAfter(tracksMarker).let { after ->
-            val configIdx = listOf(after.indexOf("],config:"), after.indexOf("],\"config\":"))
-                .filter { it >= 0 }
-                .minOrNull()
-            if (configIdx != null) after.substring(0, configIdx) else after
-        }
+        val tracksRegion = extractArrayBlock(html, "tracks")
+            ?: html.substringAfter(tracksMarker).let { after ->
+                val configIdx = listOf(after.indexOf("],config:"), after.indexOf("],\"config\":"))
+                    .filter { it >= 0 }
+                    .minOrNull()
+                if (configIdx != null) after.substring(0, configIdx) else after
+            }
 
         val trackSplit = Regex("""(?=\{\s*"?track"?\s*:\s*")""")
         val rawTracks = tracksRegion.split(trackSplit).filter { it.contains("track") }
@@ -903,31 +1065,37 @@ class MiruroProvider(
             val servers = mutableListOf<ParsedMiruroServer>()
 
             for (rawProv in rawProviders) {
-                val provSubtitles = extractSubtitles(rawProv, hoistedPrefix)
+                val provSubtitles = extractSubtitles(rawProv, hoistedPrefix, pageBaseUrl)
 
                 val srvSplit = Regex("""(?=\{\s*"?server"?\s*:\s*")""")
                 val rawServers = rawProv.split(srvSplit).filter { it.contains("server") }
                 for (rawSrv in rawServers) {
                     val srvName = findJsField(rawSrv, "server").orEmpty()
                     if (srvName.isBlank()) continue
-                    val referer = findJsField(rawSrv, "Referer").orEmpty()
-                    val origin = findJsField(rawSrv, "Origin").orEmpty()
-                        .ifBlank { extractOriginFromUrl(referer) }
+                    val referer = unescapeJsString(findJsField(rawSrv, "Referer").orEmpty())
+                    val origin = unescapeJsString(
+                        findJsField(rawSrv, "Origin").orEmpty()
+                            .ifBlank { MiruroUrlResolver.extractOrigin(referer) }
+                    )
 
-                    val streamsMatch = Pattern.compile("""(?:streams|"streams")\s*:\s*\[([^\]]*)\]""")
-                        .matcher(rawSrv)
-                    if (!streamsMatch.find()) continue
-                    val streamsBody = streamsMatch.group(1).orEmpty()
-                    val streamEntries = streamsBody.split(Regex("""\}\s*,\s*\{"""))
+                    val streamsBody = extractArrayBlock(rawSrv, "streams") ?: continue
+                    val streamEntries = splitTopLevelObjects(streamsBody)
+                        .ifEmpty { streamsBody.split(Regex("""\}\s*,\s*\{""")) }
                     val parsedStreams = mutableListOf<ParsedMiruroStream>()
                     for (rawStream in streamEntries) {
-                        val sUrl = findJsField(rawStream, "url").orEmpty()
-                        if (sUrl.isBlank()) continue
+                        val rawUrl = findJsField(rawStream, "url").orEmpty()
+                        if (rawUrl.isBlank()) continue
+                        val unescapedUrl = unescapeJsString(rawUrl)
+                        val resolvedUrl = MiruroUrlResolver.resolveMediaUrl(
+                            rawUrl = unescapedUrl,
+                            baseUrl = pageBaseUrl,
+                            fallbackReferer = referer
+                        ) ?: unescapedUrl
                         val sFormat = findJsField(rawStream, "format").orEmpty()
                         val sQuality = findJsField(rawStream, "quality").orEmpty()
                         parsedStreams.add(
                             ParsedMiruroStream(
-                                url = unescapeJsString(sUrl),
+                                url = resolvedUrl,
                                 format = sFormat,
                                 quality = sQuality
                             )
@@ -937,10 +1105,17 @@ class MiruroProvider(
                         servers.add(
                             ParsedMiruroServer(
                                 name = srvName,
-                                referer = unescapeJsString(referer),
-                                origin = unescapeJsString(origin),
+                                referer = referer,
+                                origin = origin,
                                 streams = parsedStreams,
-                                subtitles = provSubtitles
+                                subtitles = provSubtitles.map { sub ->
+                                    val resolvedSub = MiruroUrlResolver.resolveMediaUrl(
+                                        rawUrl = sub.url,
+                                        baseUrl = pageBaseUrl,
+                                        fallbackReferer = referer
+                                    ) ?: sub.url
+                                    sub.copy(url = resolvedSub)
+                                }
                             )
                         )
                     }
@@ -957,16 +1132,22 @@ class MiruroProvider(
 
     private fun extractSubtitles(
         providerChunk: String,
-        hoistedPrefix: String
+        hoistedPrefix: String,
+        pageBaseUrl: String = baseUrl
     ): List<com.example.data.models.SubtitleTrack> {
         val tracks = mutableListOf<com.example.data.models.SubtitleTrack>()
         val seenUrls = HashSet<String>()
 
         fun collectFromBlock(block: String) {
-            val entries = block.split(Regex("""\}\s*,\s*\{"""))
+            val entries = splitTopLevelObjects(block)
+                .ifEmpty { block.split(Regex("""\}\s*,\s*\{""")) }
             for (raw in entries) {
                 val fileUrl = findJsField(raw, "file") ?: findJsField(raw, "url") ?: continue
-                val cleanUrl = unescapeJsString(fileUrl)
+                val unescaped = unescapeJsString(fileUrl)
+                val cleanUrl = MiruroUrlResolver.resolveMediaUrl(
+                    rawUrl = unescaped,
+                    baseUrl = pageBaseUrl
+                ) ?: unescaped
                 if (cleanUrl.isBlank() || !seenUrls.add(cleanUrl)) continue
                 val lang = findJsField(raw, "language").orEmpty().ifBlank { "und" }
                 val label = findJsField(raw, "label").orEmpty().ifBlank { lang }
@@ -982,10 +1163,9 @@ class MiruroProvider(
             }
         }
 
-        val inlineSubMatcher = Pattern.compile("""(?:subtitles|"subtitles")\s*:\s*\[([^\]]*)\]""")
-            .matcher(providerChunk)
-        if (inlineSubMatcher.find()) {
-            collectFromBlock(inlineSubMatcher.group(1).orEmpty())
+        val inlineSubBody = extractArrayBlock(providerChunk, "subtitles")
+        if (inlineSubBody != null) {
+            collectFromBlock(inlineSubBody)
         }
 
         if (tracks.isEmpty()) {
@@ -995,13 +1175,16 @@ class MiruroProvider(
                 val varName = refMatcher.group(1).orEmpty()
                 if (varName.isNotBlank() && varName != "null" && varName != "undefined") {
                     val hoistedPattern = Pattern.compile(
-                        Pattern.quote(varName) + """\[\d+\]\s*=\s*\{([^}]*)\}"""
+                        Pattern.quote(varName) + """\[\d+\]\s*=\s*\{"""
                     )
                     val hMatcher = hoistedPattern.matcher(hoistedPrefix)
                     val hoistedBlock = StringBuilder()
                     while (hMatcher.find()) {
+                        val objStart = hMatcher.end()
+                        val objEnd = findMatchingDelimiter(hoistedPrefix, objStart, '{', '}')
+                        if (objEnd == -1) continue
                         if (hoistedBlock.isNotEmpty()) hoistedBlock.append("},{")
-                        hoistedBlock.append(hMatcher.group(1).orEmpty())
+                        hoistedBlock.append(hoistedPrefix.substring(objStart, objEnd))
                     }
                     if (hoistedBlock.isNotEmpty()) {
                         collectFromBlock(hoistedBlock.toString())
@@ -1140,16 +1323,36 @@ class MiruroProvider(
         url: String,
         headers: Map<String, String>
     ): String {
+        val sanitizedHeaders = MiruroHeaderPolicy.sanitizeHeadersForDestination(url, headers)
         val builder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> builder.header(k, v) }
-        if (!headers.containsKey("User-Agent")) {
-            builder.header("User-Agent", USER_AGENT)
+        sanitizedHeaders.forEach { (k, v) -> builder.header(k, v) }
+        if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitizedHeaders, "User-Agent").isNullOrBlank()) {
+            val fallbackUa = runCatching { userAgentProvider() }.getOrNull()?.takeIf { it.isNotBlank() } ?: USER_AGENT
+            builder.header("User-Agent", fallbackUa)
         }
         streamClient.newCall(builder.build()).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} fetching $url")
+            val respHeaders = LinkedHashMap<String, String>()
+            response.headers.forEach { pair -> respHeaders[pair.first] = pair.second }
+            val body = response.body?.string().orEmpty()
+            if (MiruroChallengeDetector.isChallengeResponse(response.code, respHeaders, body)) {
+                throw CloudflareBlockedException("Miruro resource requires browser verification (HTTP ${response.code}).")
             }
-            return response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code} fetching ${MiruroDiagnosticsSanitizer.sanitizeUrl(url)}")
+            }
+            return body
+        }
+    }
+
+    private fun safeLog(priority: Int, message: String, error: Throwable? = null) {
+        try {
+            when (priority) {
+                Log.ERROR -> if (error != null) Log.e(TAG, message, error) else Log.e(TAG, message)
+                Log.WARN -> if (error != null) Log.w(TAG, message, error) else Log.w(TAG, message)
+                else -> Log.i(TAG, message)
+            }
+        } catch (_: RuntimeException) {
+            // Safe in plain JVM unit tests without android.util.Log stubs.
         }
     }
 

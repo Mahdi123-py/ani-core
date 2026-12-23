@@ -5,14 +5,20 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.example.data.anicli.MiruroGeckoManager
+import com.example.data.anicli.MiruroScopedCookieJar
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.EventListener
 import okhttp3.Handshake
@@ -128,8 +134,10 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val aetherBridge = AetherNativeBridge(context)
 
-    // Base direct OkHttpClient (shared connection pool & tuned dispatcher for playback + pipelined downloads)
+    // Base direct OkHttpClient (isolated connection pool & dispatcher strictly for direct traffic).
+    // Uses a strictly Miruro-scoped CookieJar (only https://miruro.cx and https://*.miruro.cx).
     private val directClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(MiruroScopedCookieJar())
         .dispatcher(
             Dispatcher().apply {
                 maxRequests = 64
@@ -140,12 +148,33 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
+        .addInterceptor(createRouteLoggingInterceptor(TrafficPurpose.PROVIDER, "DIRECT", "direct", null))
         .build()
 
-    // Dedicated independent route clients
+    // Dedicated independent route clients & isolated ConnectionPools (never shared with directClient)
+    private val lifecycleMutex = Mutex()
+    private val activeSessionEpoch = AtomicLong(0L)
+
+    @Volatile
+    private var providerConnectionPool: ConnectionPool? = null
+    @Volatile
+    private var streamConnectionPool: ConnectionPool? = null
+    @Volatile
+    private var apiConnectionPool: ConnectionPool? = null
+
+    @Volatile
     private var providerTunneledClient: OkHttpClient? = null
+    @Volatile
     private var streamTunneledClient: OkHttpClient? = null
+    @Volatile
     private var apiTunneledClient: OkHttpClient? = null
+
+    // Readiness & probe diagnostics
+    private val _readinessStage = MutableStateFlow(ProxyReadinessStage.IDLE)
+    val readinessStage: StateFlow<ProxyReadinessStage> = _readinessStage.asStateFlow()
+
+    private val _lastProxyProbeResult = MutableStateFlow<ProxyProbeResult?>(null)
+    val lastProxyProbeResult: StateFlow<ProxyProbeResult?> = _lastProxyProbeResult.asStateFlow()
 
     // State flows
     private val _isInternalVpnEnabled = MutableStateFlow(prefs.getBoolean(KEY_INTERNAL_VPN_ENABLED, false))
@@ -446,12 +475,9 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
         _advancedConfig.value = newConfig.toLegacy()
         addLog("[TrafficManager] Advanced Aether config updated: transport=${newConfig.protocol.displayName}, ip=${newConfig.ipMode.displayName}, scan=${newConfig.scanMode.displayName}, noize=${newConfig.noizeProfile.displayName}, advancedMode=${newConfig.isAdvancedModeEnabled}")
 
-        if (_isInternalVpnEnabled.value && (_vpnState.value == VpnState.CONNECTED || _vpnState.value == VpnState.STARTING)) {
+        if (_isInternalVpnEnabled.value && (_vpnState.value == VpnState.CONNECTED || _vpnState.value == VpnState.STARTING || _vpnState.value == VpnState.CONNECTING)) {
             addLog("Restarting tunnel to apply new advanced Aether settings...")
-            scope.launch {
-                aetherBridge.stopTunnel()
-                startVpnInternal()
-            }
+            restartVpnInternal()
         } else {
             updateDiagnostics(null)
         }
@@ -532,12 +558,9 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
         prefs.edit().putString(KEY_SCAN_MODE, mode.name).apply()
         _scanMode.value = mode
         addLog("WireGuard scan mode set to ${mode.displayName} (${mode.description})")
-        if (_isInternalVpnEnabled.value && _vpnState.value == VpnState.CONNECTED) {
+        if (_isInternalVpnEnabled.value && (_vpnState.value == VpnState.CONNECTED || _vpnState.value == VpnState.STARTING || _vpnState.value == VpnState.CONNECTING)) {
             addLog("Restarting tunnel to apply new scan mode...")
-            scope.launch {
-                aetherBridge.stopTunnel()
-                startVpnInternal()
-            }
+            restartVpnInternal()
         } else {
             updateDiagnostics(null)
         }
@@ -578,137 +601,214 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
             return
         }
 
-        // If VPN is currently connected, reconfigure tunnel
-        if (_isInternalVpnEnabled.value && _vpnState.value == VpnState.CONNECTED) {
-            scope.launch {
-                addLog("Reconfiguring tunnel stack for API tunnel status: $enabled")
-                aetherBridge.stopTunnel()
-                startVpnInternal()
-            }
+        // If VPN is currently connected or starting, reconfigure tunnel cleanly
+        if (_isInternalVpnEnabled.value && (_vpnState.value == VpnState.CONNECTED || _vpnState.value == VpnState.STARTING || _vpnState.value == VpnState.CONNECTING)) {
+            addLog("Reconfiguring tunnel stack for API tunnel status: $enabled")
+            restartVpnInternal()
         }
     }
 
     fun retryProviderTunnel() {
         addLog("Manual Retry requested for Provider Tunnel")
-        scope.launch {
-            aetherBridge.stopTunnel()
-            _isInternalVpnEnabled.value = true
-            prefs.edit().putBoolean(KEY_INTERNAL_VPN_ENABLED, true).commit()
-            startVpnInternal()
-        }
+        _isInternalVpnEnabled.value = true
+        prefs.edit().putBoolean(KEY_INTERNAL_VPN_ENABLED, true).commit()
+        restartVpnInternal()
     }
 
     fun retryApiTunnel() {
         addLog("Manual Retry requested for API Tunnel")
+        _isApiTunnelEnabled.value = true
+        prefs.edit().putBoolean(KEY_API_TUNNEL_ENABLED, true).commit()
+        if (!_isInternalVpnEnabled.value) {
+            _isInternalVpnEnabled.value = true
+            prefs.edit().putBoolean(KEY_INTERNAL_VPN_ENABLED, true).commit()
+        }
+        restartVpnInternal()
+    }
+
+    private fun restartVpnInternal() {
+        // Bump epoch immediately before acquiring mutex so in-flight callbacks from old session are ignored right away
+        activeSessionEpoch.incrementAndGet()
         scope.launch {
-            if (_vpnState.value == VpnState.CONNECTED) {
-                aetherBridge.stopTunnel()
+            lifecycleMutex.withLock {
+                stopVpnLocked(transitionToDisabled = false)
+                if (_isInternalVpnEnabled.value) {
+                    startVpnLocked()
+                }
             }
-            _isApiTunnelEnabled.value = true
-            prefs.edit().putBoolean(KEY_API_TUNNEL_ENABLED, true).commit()
-            if (!_isInternalVpnEnabled.value) {
-                _isInternalVpnEnabled.value = true
-                prefs.edit().putBoolean(KEY_INTERNAL_VPN_ENABLED, true).commit()
-            }
-            startVpnInternal()
         }
     }
 
     private fun startVpnInternal() {
+        activeSessionEpoch.incrementAndGet()
         scope.launch {
-            _vpnState.value = VpnState.STARTING
-            _providerTunnelStatus.value = TunnelStatus.CONNECTING
-            _apiTunnelStatus.value = if (_isApiTunnelEnabled.value) TunnelStatus.CONNECTING else TunnelStatus.DISABLED
-            _providerRouteState.value = RouteState.NOT_CONFIGURED
-            _apiRouteState.value = RouteState.NOT_CONFIGURED
-            _mediaStreamRouteState.value = RouteState.NOT_CONFIGURED
-
-            val currentMode = _scanMode.value
-            val currentAdv = _advancedConfig.value
-            val currentAetherAdv = _aetherAdvancedConfig.value
-            val activeTransportDesc = if (currentAetherAdv.isAdvancedModeEnabled) currentAetherAdv.protocol.displayName else "WireGuard (${currentMode.displayName.lowercase()})"
-            addLog("Starting Aether core process ($activeTransportDesc, High Performance buffers)...")
-            updateDiagnostics(null)
-
-            aetherBridge.startTunnel(
-                enableApiTunnel = _isApiTunnelEnabled.value,
-                scanMode = currentMode,
-                advancedConfig = currentAdv,
-                aetherAdvancedConfig = currentAetherAdv,
-                coroutineScope = scope,
-                onCoreLog = { entry ->
-                    addCoreLog(entry)
-                },
-                onMetricsUpdate = { edge, rtt, psiphon ->
-                    if (edge != null) _connectedEdge.value = edge
-                    if (rtt != null) _wireguardRtt.value = rtt
-                    if (psiphon != null) _psiphonStatus.value = psiphon
-                    updateDiagnostics(null)
+            lifecycleMutex.withLock {
+                if (_isInternalVpnEnabled.value) {
+                    startVpnLocked()
                 }
-            ) { state, provStatus, apiStatus, errorMsg ->
-                val prevVpnState = _vpnState.value
-                val prevApiStatus = _apiTunnelStatus.value
-                _vpnState.value = state
-                _providerTunnelStatus.value = provStatus
-                _apiTunnelStatus.value = apiStatus
-
-                if (state == VpnState.CONNECTED && prevVpnState != VpnState.CONNECTED) {
-                    addLog("Aether native tunnel established. Initializing routes...")
-                    initTunneledClients()
-                    scope.launch {
-                        verifyRoutesAsync()
-                    }
-                } else if (state == VpnState.CONNECTED && apiStatus == TunnelStatus.CONNECTED && prevApiStatus != TunnelStatus.CONNECTED) {
-                    addLog("Psiphon API tunnel established. Verifying API route...")
-                    scope.launch {
-                        verifyApiRouteAsync()
-                    }
-                } else if (state == VpnState.CONNECTING && prevVpnState == VpnState.CONNECTED) {
-                    _providerRouteState.value = RouteState.ROUTE_READY
-                    _mediaStreamRouteState.value = RouteState.ROUTE_READY
-                    addLog("Aether tunnel reconnecting to edge...")
-                } else if (state == VpnState.CONNECTED && apiStatus == TunnelStatus.ERROR) {
-                    _apiRouteState.value = RouteState.ROUTE_ERROR
-                    val err = errorMsg ?: "Psiphon over WARP route failed"
-                    addLog(err, isError = true)
-                    updateDiagnostics(lastRouteError = err)
-                } else if (state == VpnState.ERROR) {
-                    _providerRouteState.value = RouteState.ROUTE_ERROR
-                    _apiRouteState.value = if (_isApiTunnelEnabled.value) RouteState.ROUTE_ERROR else RouteState.NOT_CONFIGURED
-                    _mediaStreamRouteState.value = RouteState.ROUTE_ERROR
-                    providerTunneledClient = null
-                    streamTunneledClient = null
-                    apiTunneledClient = null
-                    addLog("Tunnel failure: ${errorMsg ?: "Unknown error"}", isError = true)
-                }
-
-                updateDiagnostics(errorMsg)
             }
         }
     }
 
     private fun stopVpnInternal() {
+        activeSessionEpoch.incrementAndGet()
         scope.launch {
-            _vpnState.value = VpnState.STOPPING
-            updateDiagnostics(null)
+            lifecycleMutex.withLock {
+                stopVpnLocked(transitionToDisabled = true)
+            }
+        }
+    }
 
-            aetherBridge.stopTunnel()
+    private fun startVpnLocked() {
+        val myEpoch = activeSessionEpoch.incrementAndGet()
+        retireTunneledClients(reason = "starting new session epoch=$myEpoch")
 
+        _vpnState.value = VpnState.STARTING
+        _providerTunnelStatus.value = TunnelStatus.CONNECTING
+        _apiTunnelStatus.value = if (_isApiTunnelEnabled.value) TunnelStatus.CONNECTING else TunnelStatus.DISABLED
+        _providerRouteState.value = RouteState.NOT_CONFIGURED
+        _apiRouteState.value = RouteState.NOT_CONFIGURED
+        _mediaStreamRouteState.value = RouteState.NOT_CONFIGURED
+        _readinessStage.value = ProxyReadinessStage.IDLE
+        _lastProxyProbeResult.value = null
+
+        val currentMode = _scanMode.value
+        val currentAdv = _advancedConfig.value
+        val currentAetherAdv = _aetherAdvancedConfig.value
+        val activeTransportDesc = if (currentAetherAdv.isAdvancedModeEnabled) currentAetherAdv.protocol.displayName else "WireGuard (${currentMode.displayName.lowercase()})"
+        addLog("Starting Aether core process (epoch=$myEpoch, $activeTransportDesc, High Performance buffers)...")
+        updateDiagnostics(null)
+
+        aetherBridge.startTunnel(
+            enableApiTunnel = _isApiTunnelEnabled.value,
+            scanMode = currentMode,
+            advancedConfig = currentAdv,
+            aetherAdvancedConfig = currentAetherAdv,
+            coroutineScope = scope,
+            onCoreLog = { entry ->
+                if (activeSessionEpoch.get() == myEpoch) {
+                    addCoreLog(entry)
+                }
+            },
+            onMetricsUpdate = { edge, rtt, psiphon ->
+                if (activeSessionEpoch.get() != myEpoch) return@startTunnel
+                if (edge != null) _connectedEdge.value = edge
+                if (rtt != null) _wireguardRtt.value = rtt
+                if (psiphon != null) _psiphonStatus.value = psiphon
+                updateDiagnostics(null)
+            },
+            onReadinessStageChanged = { stage, probe ->
+                if (activeSessionEpoch.get() != myEpoch) return@startTunnel
+                _readinessStage.value = stage
+                if (probe != null) _lastProxyProbeResult.value = probe
+                updateDiagnostics(null)
+            },
+            sessionEpochOverride = myEpoch
+        ) { state, provStatus, apiStatus, errorMsg ->
+            if (activeSessionEpoch.get() != myEpoch) return@startTunnel
+            val prevVpnState = _vpnState.value
+            val prevApiStatus = _apiTunnelStatus.value
+
+            if (state == VpnState.CONNECTED && prevVpnState != VpnState.CONNECTED) {
+                // Build & attach isolated tunneled clients BEFORE exposing VpnState.CONNECTED
+                initTunneledClients(myEpoch)
+                _providerTunnelStatus.value = provStatus
+                _apiTunnelStatus.value = apiStatus
+                _vpnState.value = VpnState.CONNECTED
+                notifyMiruroRoutingWarning(vpnConnected = true)
+                addLog("Aether tunnel verified & clients ready (epoch=$myEpoch). Confirming route states...")
+                scope.launch {
+                    verifyRoutesAsync(myEpoch)
+                }
+            } else if (state == VpnState.CONNECTED && apiStatus == TunnelStatus.CONNECTED && prevApiStatus != TunnelStatus.CONNECTED) {
+                _providerTunnelStatus.value = provStatus
+                _apiTunnelStatus.value = apiStatus
+                _vpnState.value = state
+                addLog("Psiphon API tunnel established (epoch=$myEpoch). Verifying API route...")
+                scope.launch {
+                    verifyApiRouteAsync(myEpoch)
+                }
+            } else if (state == VpnState.CONNECTING && prevVpnState == VpnState.CONNECTED) {
+                // Evict stale sockets immediately on mid-session drop so reconnect never reuses dead connections
+                retireTunneledClients(reason = "mid-session drop/reconnect epoch=$myEpoch")
+                _providerTunnelStatus.value = provStatus
+                _apiTunnelStatus.value = apiStatus
+                _vpnState.value = state
+                _providerRouteState.value = RouteState.ROUTE_READY
+                _mediaStreamRouteState.value = RouteState.ROUTE_READY
+                addLog("Aether tunnel reconnecting to edge; evicted stale tunneled sockets...")
+            } else if (state == VpnState.CONNECTED && apiStatus == TunnelStatus.ERROR) {
+                _providerTunnelStatus.value = provStatus
+                _apiTunnelStatus.value = apiStatus
+                _vpnState.value = state
+                _apiRouteState.value = RouteState.ROUTE_ERROR
+                apiConnectionPool?.evictAll()
+                apiConnectionPool = null
+                apiTunneledClient = null
+                val err = errorMsg ?: "Psiphon over WARP route failed"
+                addLog(err, isError = true)
+                updateDiagnostics(lastRouteError = err)
+            } else if (state == VpnState.ERROR) {
+                retireTunneledClients(reason = "tunnel error epoch=$myEpoch")
+                _providerTunnelStatus.value = provStatus
+                _apiTunnelStatus.value = apiStatus
+                _vpnState.value = state
+                notifyMiruroRoutingWarning(vpnConnected = false)
+                _providerRouteState.value = RouteState.ROUTE_ERROR
+                _apiRouteState.value = if (_isApiTunnelEnabled.value) RouteState.ROUTE_ERROR else RouteState.NOT_CONFIGURED
+                _mediaStreamRouteState.value = RouteState.ROUTE_ERROR
+                _readinessStage.value = ProxyReadinessStage.FAILED
+                addLog("Tunnel failure (epoch=$myEpoch): ${errorMsg ?: "Unknown error"}", isError = true)
+            } else {
+                _providerTunnelStatus.value = provStatus
+                _apiTunnelStatus.value = apiStatus
+                _vpnState.value = state
+            }
+
+            updateDiagnostics(errorMsg)
+        }
+    }
+
+    private fun stopVpnLocked(transitionToDisabled: Boolean) {
+        _vpnState.value = VpnState.STOPPING
+        updateDiagnostics(null)
+
+        aetherBridge.stopTunnel()
+        retireTunneledClients(reason = if (transitionToDisabled) "VPN disabled" else "tunnel restart")
+
+        _providerTunnelStatus.value = TunnelStatus.DISABLED
+        _apiTunnelStatus.value = TunnelStatus.DISABLED
+        _providerRouteState.value = RouteState.NOT_CONFIGURED
+        _apiRouteState.value = RouteState.NOT_CONFIGURED
+        _mediaStreamRouteState.value = RouteState.NOT_CONFIGURED
+        _readinessStage.value = ProxyReadinessStage.IDLE
+        _lastProxyProbeResult.value = null
+        _connectedEdge.value = null
+        _wireguardRtt.value = null
+        _psiphonStatus.value = null
+        notifyMiruroRoutingWarning(vpnConnected = false)
+
+        if (transitionToDisabled) {
             _vpnState.value = VpnState.DISABLED
-            _providerTunnelStatus.value = TunnelStatus.DISABLED
-            _apiTunnelStatus.value = TunnelStatus.DISABLED
-            _providerRouteState.value = RouteState.NOT_CONFIGURED
-            _apiRouteState.value = RouteState.NOT_CONFIGURED
-            _mediaStreamRouteState.value = RouteState.NOT_CONFIGURED
-            _connectedEdge.value = null
-            _wireguardRtt.value = null
-            _psiphonStatus.value = null
-            providerTunneledClient = null
-            streamTunneledClient = null
-            apiTunneledClient = null
-
             addLog("Internal VPN cleanly stopped. Traffic reverted to direct route.")
-            updateDiagnostics(null)
+        }
+        updateDiagnostics(null)
+    }
+
+    private fun retireTunneledClients(reason: String) {
+        val hadAny = providerConnectionPool != null || streamConnectionPool != null || apiConnectionPool != null ||
+            providerTunneledClient != null || streamTunneledClient != null || apiTunneledClient != null
+        runCatching { providerConnectionPool?.evictAll() }
+        runCatching { streamConnectionPool?.evictAll() }
+        runCatching { apiConnectionPool?.evictAll() }
+        providerConnectionPool = null
+        streamConnectionPool = null
+        apiConnectionPool = null
+        providerTunneledClient = null
+        streamTunneledClient = null
+        apiTunneledClient = null
+        if (hadAny) {
+            addLog("[TrafficManager] Evicted tunneled connection pools ($reason)")
         }
     }
 
@@ -721,70 +821,145 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
     private var lastStreamLogKey: String = ""
     private val lastStreamLogTimeMs = AtomicLong(0L)
 
-    private fun createRouteLoggingInterceptor(purpose: TrafficPurpose, routeName: String): Interceptor {
+    private fun createRouteLoggingInterceptor(
+        purpose: TrafficPurpose,
+        routeName: String,
+        clientIdentity: String,
+        proxySummary: String?
+    ): Interceptor {
         return Interceptor { chain ->
             val request = chain.request()
             val providerLabel = activeTransportShortLabel()
-            val transport = when (purpose) {
-                TrafficPurpose.PROVIDER, TrafficPurpose.STREAM -> {
-                    if (_vpnState.value == VpnState.CONNECTED) providerLabel else "Direct"
-                }
-                TrafficPurpose.AI_API -> {
-                    if (_isApiTunnelEnabled.value && _apiTunnelStatus.value == TunnelStatus.CONNECTED) {
-                        "Psiphon-over-WARP"
-                    } else if (_vpnState.value == VpnState.CONNECTED) {
-                        providerLabel
-                    } else {
-                        "Direct"
-                    }
-                }
+            val transport = when {
+                clientIdentity == "direct" -> "Direct"
+                purpose == TrafficPurpose.AI_API && _isApiTunnelEnabled.value && _apiTunnelStatus.value == TunnelStatus.CONNECTED ->
+                    "Psiphon-over-WARP"
+                else -> providerLabel
             }
+            // Sanitize: log only scheme/host (never tokens, cookies, auth headers, or sensitive query parameters)
             val host = request.url.host
-            if (purpose == TrafficPurpose.STREAM) {
-                val now = System.currentTimeMillis()
-                val key = "$routeName|$transport|$host"
-                val prevTime = lastStreamLogTimeMs.get()
-                if (key != lastStreamLogKey || now - prevTime >= 3000L) {
-                    lastStreamLogKey = key
-                    lastStreamLogTimeMs.set(now)
-                    addLog("[TrafficManager] purpose=${purpose.name} route=$routeName transport=$transport host=$host")
+            val startMs = System.currentTimeMillis()
+            val proxyLabel = proxySummary ?: "none"
+
+            fun logLine(message: String, isError: Boolean = false) {
+                if (purpose == TrafficPurpose.STREAM && !isError) {
+                    val now = System.currentTimeMillis()
+                    val key = "$routeName|$clientIdentity|$host"
+                    val prevTime = lastStreamLogTimeMs.get()
+                    if (key != lastStreamLogKey || now - prevTime >= 3000L) {
+                        lastStreamLogKey = key
+                        lastStreamLogTimeMs.set(now)
+                        addLog(message, isError = false)
+                    }
+                } else {
+                    addLog(message, isError = isError)
                 }
-            } else {
-                // Log route decision without logging tokens, query parameters, or secrets
-                addLog("[TrafficManager] purpose=${purpose.name} route=$routeName transport=$transport host=$host")
             }
-            chain.proceed(request)
+
+            try {
+                val response = chain.proceed(request)
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                logLine(
+                    "[TrafficManager] purpose=${purpose.name} route=$routeName client=$clientIdentity " +
+                        "proxy=$proxyLabel transport=$transport host=$host code=${response.code} elapsed=${elapsed}ms"
+                )
+                response
+            } catch (e: Exception) {
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                val kind = aetherBridge.classifyProxyException(e)
+                val sanitizedErr = aetherBridge.sanitizeLogMessage(e.message ?: e.javaClass.simpleName)
+                logLine(
+                    "[TrafficManager] FAILED purpose=${purpose.name} route=$routeName client=$clientIdentity " +
+                        "proxy=$proxyLabel transport=$transport host=$host kind=$kind elapsed=${elapsed}ms err=$sanitizedErr",
+                    isError = true
+                )
+                throw e
+            }
         }
     }
 
-    private fun initTunneledClients() {
-        val providerProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", AetherNativeBridge.PROVIDER_PORT))
+    private fun initTunneledClients(sessionEpoch: Long) {
+        retireTunneledClients(reason = "rebuild for epoch=$sessionEpoch")
 
-        // 1. Dedicated Provider Client (Anime metadata, catalog search, scrapers)
-        providerTunneledClient = directClient.newBuilder()
+        val loopbackAddr = InetAddress.getByName(AetherNativeBridge.PROVIDER_HOST)
+        val providerProxyAddr = InetSocketAddress(loopbackAddr, AetherNativeBridge.PROVIDER_PORT)
+        val providerProxy = Proxy(Proxy.Type.SOCKS, providerProxyAddr)
+        val providerProxyDesc = "SOCKS5@${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.PROVIDER_PORT}"
+
+        val newProviderPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
+        val newStreamPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
+        val newApiPool = ConnectionPool(4, 3, TimeUnit.MINUTES)
+
+        providerConnectionPool = newProviderPool
+        streamConnectionPool = newStreamPool
+        apiConnectionPool = newApiPool
+
+        // 1. Dedicated Provider Client (isolated ConnectionPool & Dispatcher — never shared with directClient)
+        providerTunneledClient = OkHttpClient.Builder()
+            .cookieJar(MiruroScopedCookieJar())
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 48
+                    maxRequestsPerHost = 10
+                }
+            )
+            .connectionPool(newProviderPool)
             .proxy(providerProxy)
-            .addInterceptor(createRouteLoggingInterceptor(TrafficPurpose.PROVIDER, "PROVIDER"))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .retryOnConnectionFailure(true)
+            .addInterceptor(createRouteLoggingInterceptor(TrafficPurpose.PROVIDER, "PROVIDER", "provider-tunneled#e$sessionEpoch", providerProxyDesc))
             .build()
 
-        // 2. Dedicated Media Stream Client (ExoPlayer video segments, manifests, subtitles)
-        streamTunneledClient = directClient.newBuilder()
+        // 2. Dedicated Media Stream Client (isolated pool for ExoPlayer HLS segments, manifests, subtitles)
+        streamTunneledClient = OkHttpClient.Builder()
+            .cookieJar(MiruroScopedCookieJar())
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 12
+                }
+            )
+            .connectionPool(newStreamPool)
             .proxy(providerProxy)
             .connectTimeout(25, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
-            .addInterceptor(createRouteLoggingInterceptor(TrafficPurpose.STREAM, "PROVIDER"))
+            .followRedirects(true)
+            .retryOnConnectionFailure(true)
+            .addInterceptor(createRouteLoggingInterceptor(TrafficPurpose.STREAM, "PROVIDER", "stream-tunneled#e$sessionEpoch", providerProxyDesc))
             .build()
 
         // 3. Dedicated AI/API Client (Google AI Studio, NVIDIA NIM, OpenAI-compatible subtitle translation)
-        val apiProxy = if (_isApiTunnelEnabled.value) {
-            Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", AetherNativeBridge.API_PORT))
+        val useApiPort = _isApiTunnelEnabled.value
+        val apiUsesHttp = useApiPort && aetherBridge.isApiTunnelHttpProxyMode()
+        val apiProxy = if (useApiPort) {
+            Proxy(
+                if (apiUsesHttp) Proxy.Type.HTTP else Proxy.Type.SOCKS,
+                InetSocketAddress(loopbackAddr, AetherNativeBridge.API_PORT)
+            )
         } else {
             providerProxy
         }
-        apiTunneledClient = directClient.newBuilder()
+        val apiProxyDesc = if (useApiPort) {
+            "${if (apiUsesHttp) "HTTP" else "SOCKS5"}@${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.API_PORT}"
+        } else {
+            providerProxyDesc
+        }
+        apiTunneledClient = OkHttpClient.Builder()
+            .cookieJar(CookieJar.NO_COOKIES)
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 24
+                    maxRequestsPerHost = 6
+                }
+            )
+            .connectionPool(newApiPool)
             .proxy(apiProxy)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
-            .addInterceptor(createRouteLoggingInterceptor(TrafficPurpose.AI_API, "API"))
+            .followRedirects(true)
+            .addInterceptor(createRouteLoggingInterceptor(TrafficPurpose.AI_API, "API", "api-tunneled#e$sessionEpoch", apiProxyDesc))
             .build()
 
         _providerRouteState.value = RouteState.ROUTE_READY
@@ -793,30 +968,88 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
             _apiRouteState.value = RouteState.ROUTE_READY
         }
 
-        addLog("Provider HTTP client attached to SOCKS5 route on port ${AetherNativeBridge.PROVIDER_PORT}")
-        addLog("Stream HTTP client attached to SOCKS5 route on port ${AetherNativeBridge.PROVIDER_PORT}")
+        addLog("Provider HTTP client attached to $providerProxyDesc (epoch=$sessionEpoch)")
+        addLog("Stream HTTP client attached to $providerProxyDesc (epoch=$sessionEpoch)")
         if (_isApiTunnelEnabled.value) {
-            addLog("API HTTP client attached to SOCKS5 route on port ${AetherNativeBridge.API_PORT}")
+            addLog("API HTTP client attached to $apiProxyDesc (epoch=$sessionEpoch)")
         }
     }
 
-    private suspend fun verifyRoutesAsync() {
-        val providerSuccess = aetherBridge.verifyProxyRoute("127.0.0.1", AetherNativeBridge.PROVIDER_PORT)
-        if (providerSuccess) {
+    private fun buildTunnelUnavailableClient(purpose: TrafficPurpose): OkHttpClient {
+        val state = _vpnState.value
+        val routeState = when (purpose) {
+            TrafficPurpose.PROVIDER -> _providerRouteState.value
+            TrafficPurpose.STREAM -> _mediaStreamRouteState.value
+            TrafficPurpose.AI_API -> _apiRouteState.value
+        }
+        val reason = _diagnosticInfo.value.lastError
+            ?: when (state) {
+                VpnState.STARTING, VpnState.CONNECTING -> "Aether tunnel is still establishing or verifying SOCKS5 readiness"
+                VpnState.ERROR -> "Aether tunnel failed; refusing silent direct bypass"
+                VpnState.STOPPING -> "Aether tunnel is stopping"
+                else -> "Aether tunnel is not ready"
+            }
+        // Intentionally NO proxy set (proxy == null) so callers inspecting proxy see no dead route,
+        // while the interceptor strictly throws TunnelUnavailableException rather than sending traffic directly.
+        return OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .addInterceptor {
+                addLog(
+                    "[TrafficManager] BLOCKED purpose=${purpose.name} client=tunnel-unavailable " +
+                        "vpnState=$state routeState=$routeState host=${it.request().url.host} (no direct fallback while Aether enabled)",
+                    isError = true
+                )
+                throw TunnelUnavailableException(reason, state, routeState, purpose)
+            }
+            .build()
+    }
+
+    private suspend fun verifyRoutesAsync(sessionEpoch: Long) {
+        if (activeSessionEpoch.get() != sessionEpoch) return
+        val useGreetingOnly = aetherBridge.testSimulationMode &&
+            aetherBridge.httpProbeOverride == null &&
+            !aetherBridge.requireSimulatedHttpProbe
+
+        val probeResult = if (useGreetingOnly) {
+            val ok = aetherBridge.verifyProxyRoute(AetherNativeBridge.PROVIDER_HOST, AetherNativeBridge.PROVIDER_PORT)
+            ProxyProbeResult(
+                stage = if (ok) ProxyReadinessStage.PROXY_HTTP_VERIFIED else ProxyReadinessStage.FAILED,
+                failureKind = if (ok) ProxyFailureKind.NONE else ProxyFailureKind.SOCKS_HANDSHAKE_FAILED,
+                host = AetherNativeBridge.PROVIDER_HOST,
+                port = AetherNativeBridge.PROVIDER_PORT,
+                errorMessage = if (ok) null else "SOCKS5 handshake failed"
+            )
+        } else {
+            val cached = _lastProxyProbeResult.value
+            if (cached != null && cached.isReady && cached.port == AetherNativeBridge.PROVIDER_PORT) {
+                cached
+            } else {
+                aetherBridge.verifyFullProxyReadiness(
+                    host = AetherNativeBridge.PROVIDER_HOST,
+                    port = AetherNativeBridge.PROVIDER_PORT,
+                    isHttpProxy = false
+                )
+            }
+        }
+
+        if (activeSessionEpoch.get() != sessionEpoch) return
+        _lastProxyProbeResult.value = probeResult
+
+        if (probeResult.isReady) {
+            _readinessStage.value = ProxyReadinessStage.PROXY_HTTP_VERIFIED
             _providerRouteState.value = RouteState.ROUTE_ACTIVE
             _mediaStreamRouteState.value = RouteState.ROUTE_ACTIVE
-            addLog("Provider route confirmed ACTIVE on port ${AetherNativeBridge.PROVIDER_PORT}")
-            addLog("Stream media route confirmed ACTIVE on port ${AetherNativeBridge.PROVIDER_PORT}")
+            addLog("Provider route confirmed ACTIVE on ${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.PROVIDER_PORT} (epoch=$sessionEpoch)")
+            addLog("Stream media route confirmed ACTIVE on ${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.PROVIDER_PORT} (epoch=$sessionEpoch)")
         } else {
+            retireTunneledClients(reason = "route probe failed epoch=$sessionEpoch")
+            _readinessStage.value = ProxyReadinessStage.FAILED
             _vpnState.value = VpnState.ERROR
             _providerTunnelStatus.value = TunnelStatus.ERROR
             _providerRouteState.value = RouteState.ROUTE_ERROR
             _mediaStreamRouteState.value = RouteState.ROUTE_ERROR
-            providerTunneledClient = null
-            streamTunneledClient = null
-            apiTunneledClient = null
             aetherBridge.stopTunnel()
-            val err = "Provider SOCKS5 route probe failed on port ${AetherNativeBridge.PROVIDER_PORT}"
+            val err = "Provider proxy route probe failed on ${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.PROVIDER_PORT} (${probeResult.failureKind}): ${probeResult.errorMessage ?: "failed"}"
             addLog(err, isError = true)
             updateDiagnostics(lastError = err, lastRouteError = err)
             return
@@ -824,7 +1057,7 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
 
         if (_isApiTunnelEnabled.value) {
             if (_apiTunnelStatus.value == TunnelStatus.CONNECTED) {
-                verifyApiRouteAsync()
+                verifyApiRouteAsync(sessionEpoch)
             } else {
                 _apiRouteState.value = RouteState.ROUTE_READY
                 addLog("API route waiting for Psiphon tunnel establishment on port ${AetherNativeBridge.API_PORT}")
@@ -833,14 +1066,31 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
         updateDiagnostics(null)
     }
 
-    private suspend fun verifyApiRouteAsync() {
-        val apiSuccess = aetherBridge.verifyProxyRoute("127.0.0.1", AetherNativeBridge.API_PORT)
+    private suspend fun verifyApiRouteAsync(sessionEpoch: Long) {
+        if (activeSessionEpoch.get() != sessionEpoch) return
+        val useGreetingOnly = aetherBridge.testSimulationMode &&
+            aetherBridge.httpProbeOverride == null &&
+            !aetherBridge.requireSimulatedHttpProbe
+        val isHttp = aetherBridge.isApiTunnelHttpProxyMode()
+        val apiSuccess = if (useGreetingOnly) {
+            aetherBridge.verifyProxyRoute(AetherNativeBridge.PROVIDER_HOST, AetherNativeBridge.API_PORT)
+        } else {
+            aetherBridge.verifyFullProxyReadiness(
+                host = AetherNativeBridge.PROVIDER_HOST,
+                port = AetherNativeBridge.API_PORT,
+                isHttpProxy = isHttp
+            ).isReady
+        }
+        if (activeSessionEpoch.get() != sessionEpoch) return
         if (apiSuccess) {
             _apiRouteState.value = RouteState.ROUTE_ACTIVE
-            addLog("API route confirmed ACTIVE on port ${AetherNativeBridge.API_PORT}")
+            addLog("API route confirmed ACTIVE on ${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.API_PORT} (mode=${if (isHttp) "HTTP" else "SOCKS5"})")
         } else {
             _apiRouteState.value = RouteState.ROUTE_ERROR
-            val err = "API SOCKS5 route probe failed on port ${AetherNativeBridge.API_PORT}"
+            apiConnectionPool?.evictAll()
+            apiConnectionPool = null
+            apiTunneledClient = null
+            val err = "API proxy route probe failed on ${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.API_PORT}"
             addLog(err, isError = true)
             updateDiagnostics(lastRouteError = err)
         }
@@ -1044,35 +1294,101 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
             apiRouteDetails = apiDetails,
             latestTimingResult = _latestTimingResult.value,
             advancedConfig = adv,
-            aetherAdvancedConfig = _aetherAdvancedConfig.value
+            aetherAdvancedConfig = _aetherAdvancedConfig.value,
+            readinessStage = _readinessStage.value,
+            lastProxyProbeResult = _lastProxyProbeResult.value,
+            tunnelSessionEpoch = activeSessionEpoch.get()
         )
     }
 
     /**
+     * Waits until Aether provider tunnel is verified & clients are attached, or until [timeoutMs] elapses.
+     * Returns true immediately if VPN is disabled or already connected & ready.
+     */
+    suspend fun awaitTunnelReady(timeoutMs: Long = 15_000L): Boolean {
+        if (!_isInternalVpnEnabled.value) return true
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!_isInternalVpnEnabled.value) return true
+            if (isVpnConnectedForRoutingCheck() && providerTunneledClient != null) return true
+            if (_vpnState.value == VpnState.ERROR) return false
+            delay(50L)
+        }
+        return isVpnConnectedForRoutingCheck() && providerTunneledClient != null
+    }
+
+    /**
      * Resolves the dedicated OkHttpClient for the explicit traffic purpose.
-     * When Internal VPN is OFF, ALL purposes transparently use direct networking.
+     * - When Internal VPN is OFF: ALL purposes transparently use [directClient].
+     * - When Internal VPN is ON: NEVER silently fall back to [directClient]. If the tunnel is still
+     *   connecting, reconnecting, or in ERROR, returns a non-proxied guard client that throws
+     *   [TunnelUnavailableException] cleanly instead of bypassing Aether.
      *
      * Core Architectural Rule:
-     * TrafficPurpose.PROVIDER and TrafficPurpose.STREAM ALWAYS route through ProviderRoute (WireGuard).
-     * Enabling Psiphon over WARP (API tunnel) NEVER affects Provider or Stream traffic!
+     * TrafficPurpose.PROVIDER and TrafficPurpose.STREAM ALWAYS route through ProviderRoute (WireGuard/MASQUE/etc).
+     * Enabling Psiphon over WARP (API tunnel) NEVER affects Provider or Stream traffic.
      */
     fun getOkHttpClient(purpose: TrafficPurpose): OkHttpClient {
-        if (_vpnState.value != VpnState.CONNECTED || !aetherBridge.isProcessRunning() || _providerRouteState.value == RouteState.ROUTE_ERROR) {
+        if (!_isInternalVpnEnabled.value) {
             return directClient
         }
 
+        val ready = _vpnState.value == VpnState.CONNECTED &&
+            aetherBridge.isProcessRunning() &&
+            _providerRouteState.value != RouteState.ROUTE_ERROR
+
+        if (!ready) {
+            return buildTunnelUnavailableClient(purpose)
+        }
+
         return when (purpose) {
-            TrafficPurpose.PROVIDER -> providerTunneledClient ?: directClient
-            TrafficPurpose.STREAM -> streamTunneledClient ?: providerTunneledClient ?: directClient
+            TrafficPurpose.PROVIDER -> providerTunneledClient ?: buildTunnelUnavailableClient(purpose)
+            TrafficPurpose.STREAM -> streamTunneledClient ?: providerTunneledClient ?: buildTunnelUnavailableClient(purpose)
             TrafficPurpose.AI_API -> {
                 if (_isApiTunnelEnabled.value && _apiTunnelStatus.value == TunnelStatus.CONNECTED && _apiRouteState.value != RouteState.ROUTE_ERROR) {
-                    apiTunneledClient ?: directClient
+                    apiTunneledClient ?: providerTunneledClient ?: buildTunnelUnavailableClient(purpose)
                 } else if (_providerTunnelStatus.value == TunnelStatus.CONNECTED) {
-                    // Fallback to active provider tunnel if API tunnel is not yet connected
-                    providerTunneledClient ?: directClient
+                    // Route through active provider tunnel if API tunnel is disabled or not yet connected
+                    providerTunneledClient ?: buildTunnelUnavailableClient(purpose)
                 } else {
-                    directClient
+                    buildTunnelUnavailableClient(purpose)
                 }
+            }
+        }
+    }
+
+    /**
+     * Clears any in-memory cookies scoped to Miruro (`miruro.cx` / `*.miruro.cx`).
+     */
+    fun clearMiruroScopedCookies() {
+        MiruroScopedCookieJar.sharedStore.clear()
+    }
+
+    /**
+     * Returns true when Aether VPN is actively connected and routing OkHttp STREAM/PROVIDER
+     * traffic through SOCKS5. GeckoView 143 lacks a per-runtime SOCKS5 proxy API, so callers
+     * use this to detect potential exit-IP mismatch between GeckoSession and OkHttp.
+     */
+    fun isVpnConnectedForRoutingCheck(): Boolean {
+        return _vpnState.value == VpnState.CONNECTED &&
+            aetherBridge.isProcessRunning() &&
+            _providerRouteState.value != RouteState.ROUTE_ERROR
+    }
+
+    /**
+     * Returns true whenever Aether VPN is enabled (including STARTING/CONNECTING/ERROR) or active,
+     * so Miruro media/subtitle/download paths stay on the OkHttp Aether-enforced route rather than
+     * slipping out directly through GeckoWebExecutor during startup or reconnect races.
+     */
+    fun shouldBypassGeckoMediaForAether(): Boolean {
+        return _isInternalVpnEnabled.value || isVpnConnectedForRoutingCheck()
+    }
+
+    private fun notifyMiruroRoutingWarning(vpnConnected: Boolean) {
+        runCatching {
+            val gecko = MiruroGeckoManager.getInstance(context)
+            if (gecko.hasInitializedRuntime()) {
+                gecko.updateVpnRoutingMismatchWarning(vpnConnected)
             }
         }
     }

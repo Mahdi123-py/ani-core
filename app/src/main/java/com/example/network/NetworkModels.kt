@@ -1,5 +1,7 @@
 package com.example.network
 
+import java.io.IOException
+
 enum class VpnState {
     DISABLED,
     STARTING,
@@ -23,6 +25,50 @@ enum class RouteState {
     ROUTE_ACTIVE,
     ROUTE_ERROR
 }
+
+enum class ProxyReadinessStage {
+    IDLE,
+    PROCESS_STARTED,
+    TUNNEL_ESTABLISHED,
+    SOCKS_LISTENER_OPEN,
+    SOCKS_HANDSHAKE_OK,
+    PROXY_HTTP_VERIFIED,
+    FAILED
+}
+
+enum class ProxyFailureKind {
+    NONE,
+    PROXY_CONNECT_FAILED,
+    SOCKS_HANDSHAKE_FAILED,
+    DNS_FAILED,
+    REMOTE_CONNECT_FAILED,
+    TLS_FAILED,
+    HTTP_ERROR,
+    TIMEOUT
+}
+
+data class ProxyProbeResult(
+    val stage: ProxyReadinessStage,
+    val failureKind: ProxyFailureKind = ProxyFailureKind.NONE,
+    val host: String,
+    val port: Int,
+    val tcpConnectMs: Long = 0L,
+    val handshakeMs: Long = 0L,
+    val httpMs: Long = 0L,
+    val totalMs: Long = 0L,
+    val httpCode: Int? = null,
+    val errorMessage: String? = null
+) {
+    val isReady: Boolean
+        get() = stage == ProxyReadinessStage.PROXY_HTTP_VERIFIED && failureKind == ProxyFailureKind.NONE
+}
+
+class TunnelUnavailableException(
+    val reason: String,
+    val vpnState: VpnState,
+    val routeState: RouteState,
+    val purpose: TrafficPurpose
+) : IOException("Aether VPN is enabled but unavailable for $purpose (vpnState=$vpnState, routeState=$routeState): $reason")
 
 enum class TrafficPurpose {
     PROVIDER,
@@ -133,6 +179,9 @@ data class NetworkDiagnosticInfo(
     val apiRouteDetails: RouteDetails = RouteDetails(TrafficPurpose.AI_API, "API Route", "Direct", null, RouteState.NOT_CONFIGURED, "Subtitle AI translation models & APIs"),
     val latestTimingResult: RouteTimingResult? = null,
     val advancedConfig: AdvancedAetherConfig = AdvancedAetherConfig(),
-    val aetherAdvancedConfig: AetherAdvancedConfig = AetherAdvancedConfig()
+    val aetherAdvancedConfig: AetherAdvancedConfig = AetherAdvancedConfig(),
+    val readinessStage: ProxyReadinessStage = ProxyReadinessStage.IDLE,
+    val lastProxyProbeResult: ProxyProbeResult? = null,
+    val tunnelSessionEpoch: Long = 0L
 )
 

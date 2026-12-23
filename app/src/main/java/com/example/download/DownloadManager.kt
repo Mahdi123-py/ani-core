@@ -151,12 +151,27 @@ class DownloadManager(private val context: Context) {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
+    private fun miruroScopedMediaFetcher(): com.example.data.anicli.MiruroScopedMediaFetcher? {
+        return runCatching {
+            val gecko = com.example.data.anicli.MiruroGeckoManager.getInstance(context)
+            if (gecko.hasInitializedRuntime() && !networkManager.shouldBypassGeckoMediaForAether()) {
+                gecko
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
     /**
      * Inspects available quality options from a resolved [PlaybackStream] using [AniCliService].
      */
     suspend fun inspectAvailableQualities(stream: PlaybackStream): List<QualityOption> {
         val streamClient = networkManager.getOkHttpClient(TrafficPurpose.STREAM)
-        return getAniCliService().inspectAvailableQualities(stream, streamClient)
+        return getAniCliService().inspectAvailableQualities(
+            stream = stream,
+            streamClient = streamClient,
+            scopedMediaFetcher = miruroScopedMediaFetcher()
+        )
     }
 
     suspend fun inspectAvailableQualities(
@@ -421,7 +436,8 @@ class DownloadManager(private val context: Context) {
                     subtitleOption = subtitleOption,
                     headers = stream.headers,
                     destinationSubFile = destSubFile,
-                    streamClient = client
+                    streamClient = client,
+                    scopedMediaFetcher = miruroScopedMediaFetcher()
                 ).getOrElse { throw it }
             } catch (e: Exception) {
                 notificationManager.cancel(subNotifId)
@@ -1436,7 +1452,8 @@ class DownloadManager(private val context: Context) {
                             subtitleOption = subOpt,
                             headers = currentRecord.headers,
                             destinationSubFile = subFile,
-                            streamClient = streamClient
+                            streamClient = streamClient,
+                            scopedMediaFetcher = miruroScopedMediaFetcher()
                         )
                         val downloadedSub = subRes.getOrNull()
                         if (isEpisodeDeleting(currentRecord.animeId, currentRecord.episodeNumber, currentRecord.animeTitle)) {
@@ -1534,7 +1551,8 @@ class DownloadManager(private val context: Context) {
                             activePhase = DownloadNotificationManager.PHASE_VIDEO
                         )
                         repository.saveOrUpdate(currentRecord, persistToDisk = shouldPersistToDisk)
-                    }
+                    },
+                    scopedMediaFetcher = miruroScopedMediaFetcher()
                 )
 
                 val finalFile = result.getOrElse { throw it }

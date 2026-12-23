@@ -590,14 +590,21 @@ class TranslationEngine(
     ): String = withContext(Dispatchers.IO) {
         val trimmedUrl = url.trim()
         if (trimmedUrl.isBlank()) {
-            throw IllegalArgumentException("Subtitle URL is blank or empty.")
+            throw com.example.data.anicli.MiruroSubtitleException(
+                kind = com.example.data.anicli.MiruroSubtitleFailureKind.MALFORMED_URL,
+                message = "Subtitle URL is blank or empty."
+            )
         }
         val normalizedUrl = if (trimmedUrl.startsWith("//")) {
             "https:$trimmedUrl"
         } else {
             trimmedUrl
         }
-        val uri = Uri.parse(normalizedUrl)
+        val uri = runCatching { Uri.parse(normalizedUrl) }.getOrNull()
+            ?: throw com.example.data.anicli.MiruroSubtitleException(
+                kind = com.example.data.anicli.MiruroSubtitleFailureKind.MALFORMED_URL,
+                message = "Subtitle URL is malformed."
+            )
 
         if (uri.scheme == "file") {
             val file = File(uri.path ?: "")
@@ -612,23 +619,95 @@ class TranslationEngine(
             }
         }
 
-        val reqBuilder = Request.Builder().url(normalizedUrl)
-        reqBuilder.header(
-            "User-Agent",
-            headers["User-Agent"] ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        )
-        headers["Referer"]?.let { reqBuilder.header("Referer", it) }
+        if (!normalizedUrl.startsWith("http://", ignoreCase = true) &&
+            !normalizedUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            throw com.example.data.anicli.MiruroSubtitleException(
+                kind = com.example.data.anicli.MiruroSubtitleFailureKind.MALFORMED_URL,
+                message = "Unsupported subtitle URL scheme."
+            )
+        }
 
-        val streamClient = runCatching {
+        val isMiruroHost = com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(normalizedUrl)
+        val geckoManager = if (isMiruroHost) {
+            runCatching { com.example.data.anicli.MiruroGeckoManager.getInstance(context) }.getOrNull()
+        } else {
+            null
+        }
+        val netManager = runCatching {
             com.example.network.AniCoreNetworkManager.getInstance(context)
-                .getOkHttpClient(com.example.network.TrafficPurpose.STREAM)
-        }.getOrNull() ?: httpClient
+        }.getOrNull()
+
+        val outgoingHeaders = com.example.data.anicli.MiruroHeaderPolicy.sanitizeHeadersForDestination(
+            targetUrl = normalizedUrl,
+            headers = headers
+        ).toMutableMap()
+        if (com.example.data.anicli.MiruroHeaderPolicy.findHeaderIgnoreCase(outgoingHeaders, "User-Agent").isNullOrBlank()) {
+            val preferredUa = geckoManager?.getResolvedUserAgent()?.takeIf { it.isNotBlank() }
+                ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            outgoingHeaders["User-Agent"] = preferredUa
+        }
+        if (isMiruroHost) {
+            if (com.example.data.anicli.MiruroHeaderPolicy.findHeaderIgnoreCase(outgoingHeaders, "Referer").isNullOrBlank()) {
+                val defaultRef = com.example.data.anicli.MiruroUrlResolver.defaultRefererFor(
+                    com.example.data.anicli.MiruroProvider.DEFAULT_BASE_URL,
+                    normalizedUrl
+                )
+                if (defaultRef.isNotBlank()) outgoingHeaders["Referer"] = defaultRef
+            }
+            if (com.example.data.anicli.MiruroHeaderPolicy.findHeaderIgnoreCase(outgoingHeaders, "Origin").isNullOrBlank()) {
+                val origin = com.example.data.anicli.MiruroUrlResolver.extractOrigin(
+                    com.example.data.anicli.MiruroHeaderPolicy.findHeaderIgnoreCase(outgoingHeaders, "Referer").orEmpty()
+                )
+                if (origin.isNotBlank()) outgoingHeaders["Origin"] = origin
+            }
+        }
+
+        val sanitizedTarget = com.example.data.anicli.MiruroDiagnosticsSanitizer.sanitizeUrl(normalizedUrl)
+        val useBrowserScoped = isMiruroHost &&
+            geckoManager != null &&
+            geckoManager.hasInitializedRuntime() &&
+            netManager?.shouldBypassGeckoMediaForAether() != true
+
+        if (useBrowserScoped && geckoManager != null) {
+            val resp = geckoManager.fetch(normalizedUrl, outgoingHeaders)
+            if (resp.httpCode !in 200..299) {
+                throw com.example.data.anicli.MiruroSubtitleValidator.classifyHttpFailure(
+                    httpCode = resp.httpCode,
+                    headers = resp.headers,
+                    bodySample = resp.body,
+                    sanitizedTarget = sanitizedTarget
+                )
+            }
+            return@withContext com.example.data.anicli.MiruroSubtitleValidator.validateSubtitleBody(
+                rawBody = resp.body,
+                headers = resp.headers,
+                sanitizedTarget = sanitizedTarget
+            )
+        }
+
+        val reqBuilder = Request.Builder().url(normalizedUrl)
+        outgoingHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        val streamClient = netManager?.getOkHttpClient(com.example.network.TrafficPurpose.STREAM) ?: httpClient
 
         streamClient.newCall(reqBuilder.build()).execute().use { response ->
+            val respHeaders = LinkedHashMap<String, String>()
+            response.headers.forEach { pair -> respHeaders[pair.first] = pair.second }
+            val rawBody = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw Exception("HTTP ${response.code} downloading subtitle")
+                throw com.example.data.anicli.MiruroSubtitleValidator.classifyHttpFailure(
+                    httpCode = response.code,
+                    headers = respHeaders,
+                    bodySample = rawBody,
+                    sanitizedTarget = sanitizedTarget
+                )
             }
-            response.body?.string().orEmpty().removePrefix("\uFEFF")
+            com.example.data.anicli.MiruroSubtitleValidator.validateSubtitleBody(
+                rawBody = rawBody,
+                headers = respHeaders,
+                sanitizedTarget = sanitizedTarget
+            )
         }
     }
 

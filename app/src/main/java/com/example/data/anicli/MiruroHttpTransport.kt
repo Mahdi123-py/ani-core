@@ -58,7 +58,13 @@ data class MiruroRuntimeDiagnostics(
     val lastBrowserTitle: String? = null,
     val browserPageState: MiruroBrowserPageState = MiruroBrowserPageState.IDLE,
     val bridgeInstalled: Boolean = false,
-    val bridgeConnected: Boolean = false
+    val bridgeConnected: Boolean = false,
+    val persistedProfileProbed: Boolean = false,
+    val restoredFromPersistedProfile: Boolean = false,
+    val lastInvalidationReason: String? = null,
+    val lastProbeFailureKind: String? = null,
+    val resolvedUserAgentPresent: Boolean = false,
+    val vpnRoutingMismatchWarning: Boolean = false
 )
 
 enum class MiruroFailureKind {
@@ -280,9 +286,32 @@ class MiruroVerificationController(
         _state.value = next
     }
 
-    fun onDialogOpened() {
+    /**
+     * Marks that the verification dialog became visible.
+     * When [preserveVerified] is true and the controller is already [MiruroVerificationState.VERIFIED],
+     * opening the dialog does NOT downgrade the verified session to [MiruroVerificationState.WAITING_FOR_USER].
+     */
+    fun onDialogOpened(preserveVerified: Boolean = false) {
         _lastError.value = null
+        if (preserveVerified && _state.value == MiruroVerificationState.VERIFIED) {
+            return
+        }
         _state.value = MiruroVerificationState.WAITING_FOR_USER
+    }
+
+    /**
+     * Handles dialog dismissal separately from explicit cancellation of an unverified challenge.
+     * If a valid session is still retained ([hasValidSession] == true), state remains [MiruroVerificationState.VERIFIED]
+     * and [autoPromptSuppressed] is not tripped.
+     */
+    fun onDialogDismissed(hasValidSession: Boolean) {
+        if (hasValidSession) {
+            _lastError.value = null
+            _autoPromptSuppressed.value = false
+            _state.value = MiruroVerificationState.VERIFIED
+        } else {
+            onUserCancelled()
+        }
     }
 
     fun onVerifyingSession() {
@@ -299,6 +328,17 @@ class MiruroVerificationController(
     fun onVerificationProbeFailed(reason: String) {
         _lastError.value = reason
         _state.value = MiruroVerificationState.VERIFICATION_FAILED
+    }
+
+    /**
+     * Records a transient browser/network/404/bridge-timeout error without turning an
+     * otherwise valid session into a Cloudflare challenge or SESSION_EXPIRED state.
+     */
+    fun onTransientProbeFailure(reason: String) {
+        _lastError.value = reason
+        if (_state.value != MiruroVerificationState.VERIFIED) {
+            _state.value = MiruroVerificationState.VERIFICATION_FAILED
+        }
     }
 
     fun onVerifiedResponseReceived() {

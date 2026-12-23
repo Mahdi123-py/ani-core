@@ -756,7 +756,7 @@ fun AnimekoApp(
                     state = globalVerificationState,
                     isVisible = globalVerificationVisible,
                     lastError = globalVerificationError,
-                    onOpenVerification = { globalVerificationManager.requestManualVerification() },
+                    onOpenVerification = { globalVerificationManager.requestVerificationIfNeeded() },
                     onRetry = { globalVerificationManager.retryVerification() }
                 )
             }
@@ -854,7 +854,7 @@ fun AnimekoApp(
                         state = globalVerificationState,
                         isVisible = globalVerificationVisible,
                         lastError = globalVerificationError,
-                        onOpenVerification = { globalVerificationManager.requestManualVerification() },
+                        onOpenVerification = { globalVerificationManager.requestVerificationIfNeeded() },
                         onRetry = { globalVerificationManager.retryVerification() }
                     )
                 }
@@ -1096,7 +1096,7 @@ fun AnimekoApp(
                                 state = globalVerificationState,
                                 isVisible = globalVerificationVisible,
                                 lastError = globalVerificationError,
-                                onOpenVerification = { globalVerificationManager.requestManualVerification() },
+                                onOpenVerification = { globalVerificationManager.requestVerificationIfNeeded() },
                                 onRetry = { globalVerificationManager.retryVerification() }
                             )
 

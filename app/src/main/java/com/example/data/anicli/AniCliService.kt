@@ -757,19 +757,29 @@ class AniCliService(
         return modes
     }
 
-    private fun fetchAndParseAudioTracks(
+    private suspend fun fetchAndParseAudioTracks(
         stream: PlaybackStream,
-        streamClient: OkHttpClient
+        streamClient: OkHttpClient,
+        scopedMediaFetcher: MiruroScopedMediaFetcher? = null
     ): List<HlsAudioTrack> {
         return runCatching {
-            val reqBuilder = Request.Builder().url(stream.url)
-            reqBuilder.header("User-Agent", stream.headers["User-Agent"] ?: USER_AGENT)
-            stream.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-            streamClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching emptyList()
-                val body = resp.body?.string().orEmpty()
-                parseMasterPlaylistAudioTracks(stream.url, body)
+            val sanitized = MiruroHeaderPolicy.sanitizeHeadersForDestination(stream.url, stream.headers)
+            val body = if (scopedMediaFetcher != null && MiruroHostPolicy.isMiruroHttpsUrl(stream.url)) {
+                val resp = scopedMediaFetcher.fetch(stream.url, sanitized)
+                if (resp.httpCode !in 200..299) return@runCatching emptyList()
+                resp.body
+            } else {
+                val reqBuilder = Request.Builder().url(stream.url)
+                if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitized, "User-Agent").isNullOrBlank()) {
+                    reqBuilder.header("User-Agent", USER_AGENT)
+                }
+                sanitized.forEach { (k, v) -> reqBuilder.header(k, v) }
+                streamClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching emptyList()
+                    resp.body?.string().orEmpty()
+                }
             }
+            parseMasterPlaylistAudioTracks(stream.url, body)
         }.getOrDefault(emptyList())
     }
 
@@ -1112,14 +1122,16 @@ class AniCliService(
      */
     suspend fun inspectAvailableQualities(
         stream: PlaybackStream,
-        streamClient: OkHttpClient = httpClient
-    ): List< com.example.download.model.QualityOption> = withContext(Dispatchers.IO) {
-        inspectAvailableQualitiesWithPlaylist(stream, streamClient).first
+        streamClient: OkHttpClient = httpClient,
+        scopedMediaFetcher: MiruroScopedMediaFetcher? = null
+    ): List<com.example.download.model.QualityOption> = withContext(Dispatchers.IO) {
+        inspectAvailableQualitiesWithPlaylist(stream, streamClient, scopedMediaFetcher).first
     }
 
     private suspend fun inspectAvailableQualitiesWithPlaylist(
         stream: PlaybackStream,
-        streamClient: OkHttpClient = httpClient
+        streamClient: OkHttpClient = httpClient,
+        scopedMediaFetcher: MiruroScopedMediaFetcher? = null
     ): Pair<List<com.example.download.model.QualityOption>, Pair<String, String>?> = withContext(Dispatchers.IO) {
         val url = stream.url.trim()
         if (url.isBlank()) return@withContext emptyList<com.example.download.model.QualityOption>() to null
@@ -1139,12 +1151,10 @@ class AniCliService(
         }
 
         runCatching {
-            val reqBuilder = Request.Builder().url(url)
-            reqBuilder.header("User-Agent", stream.headers["User-Agent"] ?: USER_AGENT)
-            stream.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-
-            streamClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
+            val sanitized = MiruroHeaderPolicy.sanitizeHeadersForDestination(url, stream.headers)
+            val body = if (scopedMediaFetcher != null && MiruroHostPolicy.isMiruroHttpsUrl(url)) {
+                val resp = scopedMediaFetcher.fetch(url, sanitized)
+                if (resp.httpCode !in 200..299) {
                     return@runCatching listOf(
                         com.example.download.model.QualityOption(
                             label = "best (Auto HLS)",
@@ -1154,21 +1164,41 @@ class AniCliService(
                         )
                     ) to null
                 }
-                val body = resp.body?.string().orEmpty()
-                val prefetched = if (body.isNotBlank()) url to body else null
-                val variants = parseMasterPlaylistVariants(url, body)
-                if (variants.isNotEmpty()) {
-                    variants to prefetched
-                } else {
-                    listOf(
-                        com.example.download.model.QualityOption(
-                            label = stream.quality.ifBlank { "Source (HLS)" },
-                            resolution = "Source",
-                            streamUrl = url,
-                            isMasterVariant = false
-                        )
-                    ) to prefetched
+                resp.body
+            } else {
+                val reqBuilder = Request.Builder().url(url)
+                if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitized, "User-Agent").isNullOrBlank()) {
+                    reqBuilder.header("User-Agent", USER_AGENT)
                 }
+                sanitized.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+                streamClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return@runCatching listOf(
+                            com.example.download.model.QualityOption(
+                                label = "best (Auto HLS)",
+                                resolution = "Auto",
+                                streamUrl = url,
+                                isMasterVariant = false
+                            )
+                        ) to null
+                    }
+                    resp.body?.string().orEmpty()
+                }
+            }
+            val prefetched = if (body.isNotBlank()) url to body else null
+            val variants = parseMasterPlaylistVariants(url, body)
+            if (variants.isNotEmpty()) {
+                variants to prefetched
+            } else {
+                listOf(
+                    com.example.download.model.QualityOption(
+                        label = stream.quality.ifBlank { "Source (HLS)" },
+                        resolution = "Source",
+                        streamUrl = url,
+                        isMasterVariant = false
+                    )
+                ) to prefetched
             }
         }.getOrElse {
             listOf(
@@ -1258,9 +1288,10 @@ class AniCliService(
     private suspend fun selectQualityWithPlaylist(
         stream: PlaybackStream,
         requestedQuality: String,
-        streamClient: OkHttpClient = httpClient
+        streamClient: OkHttpClient = httpClient,
+        scopedMediaFetcher: MiruroScopedMediaFetcher? = null
     ): Pair<com.example.download.model.QualityOption, Pair<String, String>?> = withContext(Dispatchers.IO) {
-        val (available, prefetched) = inspectAvailableQualitiesWithPlaylist(stream, streamClient)
+        val (available, prefetched) = inspectAvailableQualitiesWithPlaylist(stream, streamClient, scopedMediaFetcher)
         if (available.isEmpty()) {
             return@withContext com.example.download.model.QualityOption(
                 label = requestedQuality.ifBlank { "Auto" },
@@ -1383,7 +1414,8 @@ class AniCliService(
             totalSegments: Int,
             speedBytesPerSec: Long,
             etaSeconds: Long
-        ) -> Unit
+        ) -> Unit,
+        scopedMediaFetcher: MiruroScopedMediaFetcher? = null
     ): Result<java.io.File> = withContext(Dispatchers.IO) {
         runCatching {
             val parentDir = destinationFile.parentFile
@@ -1394,7 +1426,7 @@ class AniCliService(
                 throw java.io.IOException("Insufficient storage space in ${parentDir.absolutePath}")
             }
 
-            val (resolvedOption, prefetchedPlaylist) = selectQualityWithPlaylist(stream, selectedQuality, streamClient)
+            val (resolvedOption, prefetchedPlaylist) = selectQualityWithPlaylist(stream, selectedQuality, streamClient, scopedMediaFetcher)
             val targetUrl = resolvedOption.streamUrl.ifBlank { stream.url }
             val isM3u8 = targetUrl.contains(".m3u8", ignoreCase = true) || stream.url.contains(".m3u8", ignoreCase = true)
             val separateAudioPlaylistUrl = stream.selectedAudioVariant?.audioUri
@@ -1414,7 +1446,8 @@ class AniCliService(
                     streamClient = streamClient,
                     isPaused = isPaused,
                     isCancelled = isCancelled,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    scopedMediaFetcher = scopedMediaFetcher
                 )
             } else {
                 downloadDirectStream(
@@ -1441,25 +1474,41 @@ class AniCliService(
         streamClient: OkHttpClient,
         isPaused: () -> Boolean,
         isCancelled: () -> Boolean,
-        onProgress: suspend (Long, Long, Int, Int, Long, Long) -> Unit
+        onProgress: suspend (Long, Long, Int, Int, Long, Long) -> Unit,
+        scopedMediaFetcher: MiruroScopedMediaFetcher? = null
     ): java.io.File {
         fun buildReq(url: String): Request {
+            val sanitized = MiruroHeaderPolicy.sanitizeHeadersForDestination(url, headers)
             val b = Request.Builder().url(url)
-            b.header("User-Agent", headers["User-Agent"] ?: USER_AGENT)
-            headers.forEach { (k, v) -> b.header(k, v) }
+            if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitized, "User-Agent").isNullOrBlank()) {
+                b.header("User-Agent", USER_AGENT)
+            }
+            sanitized.forEach { (k, v) -> b.header(k, v) }
             return b.build()
+        }
+
+        suspend fun fetchPlaylistText(url: String, errorLabel: String): String {
+            if (scopedMediaFetcher != null && MiruroHostPolicy.isMiruroHttpsUrl(url)) {
+                val sanitized = MiruroHeaderPolicy.sanitizeHeadersForDestination(url, headers)
+                val resp = scopedMediaFetcher.fetch(url, sanitized)
+                if (resp.httpCode !in 200..299) {
+                    throw java.io.IOException("$errorLabel (HTTP ${resp.httpCode})")
+                }
+                return resp.body.ifBlank { throw java.io.IOException("Empty HLS playlist response") }
+            }
+            return streamClient.newCall(buildReq(url)).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw java.io.IOException("$errorLabel (HTTP ${resp.code})")
+                }
+                resp.body?.string() ?: throw java.io.IOException("Empty HLS playlist response")
+            }
         }
 
         // 1. Reuse prefetched playlist if available for the same URL to eliminate duplicate GET RTT
         val initialText = if (prefetchedPlaylist != null && prefetchedPlaylist.first == mediaOrMasterUrl && prefetchedPlaylist.second.isNotBlank()) {
             prefetchedPlaylist.second
         } else {
-            streamClient.newCall(buildReq(mediaOrMasterUrl)).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw java.io.IOException("Failed to fetch HLS playlist (HTTP ${resp.code})")
-                }
-                resp.body?.string() ?: throw java.io.IOException("Empty HLS playlist response")
-            }
+            fetchPlaylistText(mediaOrMasterUrl, "Failed to fetch HLS playlist")
         }
 
         if (!initialText.trimStart().startsWith("#EXTM3U")) {
@@ -1471,12 +1520,7 @@ class AniCliService(
             val variants = parseMasterPlaylistVariants(mediaOrMasterUrl, initialText)
             val chosen = variants.firstOrNull()
                 ?: throw java.io.IOException("HLS master playlist contained no playable variant streams")
-            val variantBody = streamClient.newCall(buildReq(chosen.streamUrl)).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw java.io.IOException("Failed to fetch HLS variant playlist (HTTP ${resp.code})")
-                }
-                resp.body?.string() ?: throw java.io.IOException("Empty HLS variant playlist")
-            }
+            val variantBody = fetchPlaylistText(chosen.streamUrl, "Failed to fetch HLS variant playlist")
             chosen.streamUrl to variantBody
         } else {
             mediaOrMasterUrl to initialText
@@ -2214,7 +2258,8 @@ class AniCliService(
         subtitleOption: com.example.download.model.DownloadSubtitleOption,
         headers: Map<String, String>,
         destinationSubFile: java.io.File,
-        streamClient: OkHttpClient = httpClient
+        streamClient: OkHttpClient = httpClient,
+        scopedMediaFetcher: MiruroScopedMediaFetcher? = null
     ): Result<java.io.File?> = withContext(Dispatchers.IO) {
         if (subtitleOption.isNone || subtitleOption.url.isBlank()) {
             return@withContext Result.success(null)
@@ -2241,24 +2286,62 @@ class AniCliService(
                     sourceFile.copyTo(tempSubFile, overwrite = true)
                     com.example.download.storage.DownloadStorageHelper.finalizeTempFile(tempSubFile, destinationSubFile)
                 } else {
-                    val reqBuilder = Request.Builder().url(url)
-                    reqBuilder.header("User-Agent", headers["User-Agent"] ?: USER_AGENT)
-                    headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-
-                    streamClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            throw java.io.IOException("Subtitle download failed (HTTP ${resp.code})")
-                        }
-                        val text = resp.body?.string().orEmpty()
-                        if (text.isBlank() ||
-                            text.trimStart().startsWith("<!DOCTYPE html", ignoreCase = true) ||
-                            text.trimStart().startsWith("<html", ignoreCase = true)
-                        ) {
-                            throw java.io.IOException("Subtitle response was empty or an HTML error page")
-                        }
-                        tempSubFile.writeText(text, Charsets.UTF_8)
-                        com.example.download.storage.DownloadStorageHelper.finalizeTempFile(tempSubFile, destinationSubFile)
+                    if (!url.startsWith("http://", ignoreCase = true) &&
+                        !url.startsWith("https://", ignoreCase = true)
+                    ) {
+                        throw MiruroSubtitleException(
+                            kind = MiruroSubtitleFailureKind.MALFORMED_URL,
+                            message = "Unsupported subtitle URL scheme."
+                        )
                     }
+                    val sanitized = MiruroHeaderPolicy.sanitizeHeadersForDestination(url, headers).toMutableMap()
+                    if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitized, "User-Agent").isNullOrBlank()) {
+                        sanitized["User-Agent"] = USER_AGENT
+                    }
+                    if (MiruroHostPolicy.isMiruroHttpsUrl(url)) {
+                        if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitized, "Referer").isNullOrBlank()) {
+                            val defaultRef = MiruroUrlResolver.defaultRefererFor(MiruroProvider.DEFAULT_BASE_URL, url)
+                            if (defaultRef.isNotBlank()) sanitized["Referer"] = defaultRef
+                        }
+                        if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitized, "Origin").isNullOrBlank()) {
+                            val origin = MiruroUrlResolver.extractOrigin(
+                                MiruroHeaderPolicy.findHeaderIgnoreCase(sanitized, "Referer").orEmpty()
+                            )
+                            if (origin.isNotBlank()) sanitized["Origin"] = origin
+                        }
+                    }
+
+                    val (statusCode, respHeaders, text) = if (
+                        scopedMediaFetcher != null && MiruroHostPolicy.isMiruroHttpsUrl(url)
+                    ) {
+                        val resp = scopedMediaFetcher.fetch(url, sanitized)
+                        Triple(resp.httpCode, resp.headers, resp.body)
+                    } else {
+                        val reqBuilder = Request.Builder().url(url)
+                        sanitized.forEach { (k, v) -> reqBuilder.header(k, v) }
+                        streamClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            val hdrs = LinkedHashMap<String, String>()
+                            resp.headers.forEach { pair -> hdrs[pair.first] = pair.second }
+                            Triple(resp.code, hdrs, resp.body?.string().orEmpty())
+                        }
+                    }
+
+                    val sanitizedTarget = MiruroDiagnosticsSanitizer.sanitizeUrl(url)
+                    if (statusCode !in 200..299) {
+                        throw MiruroSubtitleValidator.classifyHttpFailure(
+                            httpCode = statusCode,
+                            headers = respHeaders,
+                            bodySample = text,
+                            sanitizedTarget = sanitizedTarget
+                        )
+                    }
+                    val cleanedText = MiruroSubtitleValidator.validateSubtitleBody(
+                        rawBody = text,
+                        headers = respHeaders,
+                        sanitizedTarget = sanitizedTarget
+                    )
+                    tempSubFile.writeText(cleanedText, Charsets.UTF_8)
+                    com.example.download.storage.DownloadStorageHelper.finalizeTempFile(tempSubFile, destinationSubFile)
                 }
             } catch (e: Exception) {
                 if (tempSubFile.exists()) tempSubFile.delete()
