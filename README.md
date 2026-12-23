@@ -22,7 +22,7 @@
 
 ## 📖 Table of Contents
 
-- [Project Overview](#project-overview)
+- [Project Overview](#-project-overview)
 - [App Identity](#app-identity)
 - [Features](#features)
 - [Architecture and Project Structure](#architecture-and-project-structure)
