@@ -1,6 +1,7 @@
 package com.example.ui.onboarding
 
 import android.content.Context
+import com.example.data.anicli.AnimeProviderManager
 
 /**
  * Versioned persistence for Ani-Core's first-launch onboarding experience.
@@ -12,6 +13,7 @@ import android.content.Context
 object OnboardingPreferences {
     const val PREFS_NAME = "anicore_onboarding"
     const val KEY_COMPLETED_VERSION = "completed_onboarding_version"
+    const val KEY_HIANIME_PROMPT_HANDLED = "hianime_onboarding_prompt_handled"
 
     /**
      * Increment only when a major product tour justifies re-introducing
@@ -38,6 +40,31 @@ object OnboardingPreferences {
     ) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putInt(KEY_COMPLETED_VERSION, version).apply()
+    }
+
+    fun isHiAnimePromptHandled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_HIANIME_PROMPT_HANDLED, false)
+    }
+
+    fun markHiAnimePromptHandled(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_HIANIME_PROMPT_HANDLED, true).apply()
+    }
+
+    /**
+     * Returns `true` for existing users who completed an earlier onboarding version
+     * without the HiAnime slide, have not been shown the one-time migration prompt yet,
+     * and have not explicitly saved a HiAnime preference in Settings.
+     */
+    fun shouldShowHiAnimePrompt(
+        context: Context,
+        providerManager: AnimeProviderManager = AnimeProviderManager.getInstance(context)
+    ): Boolean {
+        if (shouldShowOnboarding(context)) return false
+        if (isHiAnimePromptHandled(context)) return false
+        if (providerManager.hasExplicitHiAnimeChoice()) return false
+        return true
     }
 
     fun reset(context: Context) {

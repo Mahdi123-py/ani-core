@@ -14,9 +14,13 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +48,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.anicli.GlobalVerificationState
@@ -54,8 +59,47 @@ import com.example.ui.theme.AniCoreCrimson
 import com.example.ui.theme.LocalGlassPalette
 
 /**
+ * Shared layout metrics and stacking container for Ani-Core's bottom-right floating controls
+ * ([GlobalMiruroVerificationIndicator] stacked immediately above [FloatingVpnIndicator]).
+ */
+object FloatingOverlayLayout {
+    val StartMargin: Dp = 16.dp
+    val EndMargin: Dp = 16.dp
+    val BottomMarginWithBar: Dp = 82.dp
+    val BottomMarginNoBar: Dp = 18.dp
+    val StackSpacing: Dp = 10.dp
+    val VerificationMaxWidth: Dp = 320.dp
+}
+
+@Composable
+fun FloatingStatusOverlayStack(
+    bottomMargin: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = modifier
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(
+                start = FloatingOverlayLayout.StartMargin,
+                end = FloatingOverlayLayout.EndMargin,
+                bottom = bottomMargin
+            )
+            .testTag("floating_status_overlay_stack"),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(
+            space = FloatingOverlayLayout.StackSpacing,
+            alignment = Alignment.Bottom
+        ),
+        content = content
+    )
+}
+
+/**
  * Compact, reusable floating Miruro verification pill matching [FloatingVpnIndicator]'s
- * glassmorphic style. Safe to overlay on Home, Search, DetailScreen, and Media3PlayerView.
+ * glassmorphic style. Positioned in the bottom-right corner via [FloatingStatusOverlayStack]
+ * so it sits cleanly above the VPN indicator and never overlaps the Search sidebar.
  */
 @Composable
 fun GlobalMiruroVerificationIndicator(
@@ -71,8 +115,8 @@ fun GlobalMiruroVerificationIndicator(
 
     AnimatedVisibility(
         visible = shouldShow,
-        enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
-        exit = fadeOut(tween(180)) + slideOutVertically { -it / 2 },
+        enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
+        exit = fadeOut(tween(180)) + slideOutVertically { it / 2 },
         modifier = modifier
     ) {
         val glass = LocalGlassPalette.current
@@ -130,7 +174,7 @@ fun GlobalMiruroVerificationIndicator(
         val shape = RoundedCornerShape(999.dp)
         Box(
             modifier = Modifier
-                .widthIn(max = 420.dp)
+                .widthIn(max = FloatingOverlayLayout.VerificationMaxWidth)
                 .heightIn(min = 48.dp)
                 .minimumInteractiveComponentSize()
                 .clip(shape)

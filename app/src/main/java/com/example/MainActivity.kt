@@ -25,8 +25,21 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import com.example.ui.components.design.LocalHazeState
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
@@ -70,6 +83,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.anicli.AnimeProviderManager
 import com.example.data.anicli.GlobalVerificationManager
 import com.example.data.anicli.MiruroFailureKind
 import com.example.data.anicli.MiruroOperationType
@@ -80,6 +94,8 @@ import com.example.data.models.EpisodeItem
 import com.example.download.DownloadManager
 import com.example.network.AniCoreNetworkManager
 import com.example.ui.components.EpisodeNavigationHelper
+import com.example.ui.components.FloatingOverlayLayout
+import com.example.ui.components.FloatingStatusOverlayStack
 import com.example.ui.components.GlobalMiruroVerificationIndicator
 import com.example.ui.components.MiruroVerificationDialog
 import com.example.ui.onboarding.OnboardingPreferences
@@ -360,6 +376,14 @@ fun AnimekoApp(
         )
     }
     var showAppTourReplay by remember { mutableStateOf(false) }
+    val providerManager = remember(context) { AnimeProviderManager.getInstance(context) }
+    var showHiAnimeMigrationPrompt by remember {
+        mutableStateOf(
+            openDownloadsRequest == null &&
+                !showOnboarding &&
+                OnboardingPreferences.shouldShowHiAnimePrompt(context, providerManager)
+        )
+    }
 
     fun cancelEpisodeTransition() {
         episodeTransitionJob?.cancel()
@@ -724,17 +748,18 @@ fun AnimekoApp(
                 }
             )
 
-            GlobalMiruroVerificationIndicator(
-                state = globalVerificationState,
-                isVisible = globalVerificationVisible,
-                lastError = globalVerificationError,
-                onOpenVerification = { globalVerificationManager.requestManualVerification() },
-                onRetry = { globalVerificationManager.retryVerification() },
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 12.dp, start = 16.dp, end = 16.dp)
-            )
+            FloatingStatusOverlayStack(
+                bottomMargin = FloatingOverlayLayout.BottomMarginNoBar,
+                modifier = Modifier.align(Alignment.BottomEnd)
+            ) {
+                GlobalMiruroVerificationIndicator(
+                    state = globalVerificationState,
+                    isVisible = globalVerificationVisible,
+                    lastError = globalVerificationError,
+                    onOpenVerification = { globalVerificationManager.requestManualVerification() },
+                    onRetry = { globalVerificationManager.retryVerification() }
+                )
+            }
         }
     } else {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -820,6 +845,19 @@ fun AnimekoApp(
                         )
                     }
                 )
+
+                FloatingStatusOverlayStack(
+                    bottomMargin = FloatingOverlayLayout.BottomMarginNoBar,
+                    modifier = Modifier.align(Alignment.BottomEnd)
+                ) {
+                    GlobalMiruroVerificationIndicator(
+                        state = globalVerificationState,
+                        isVisible = globalVerificationVisible,
+                        lastError = globalVerificationError,
+                        onOpenVerification = { globalVerificationManager.requestManualVerification() },
+                        onRetry = { globalVerificationManager.retryVerification() }
+                    )
+                }
             } else {
                 val openSettingsWith: (com.example.ui.screens.SettingsCategory) -> Unit = { category ->
                     if (currentTab != NavTab.SETTINGS) {
@@ -1045,39 +1083,99 @@ fun AnimekoApp(
                             }
                         }
 
-                        // Floating VPN Indicator (respects Show VPN Quick Access; UI visibility only)
-                        if (showVpnQuickAccess && currentTab != NavTab.SETTINGS) {
-                            FloatingVpnIndicator(
-                                modifier = Modifier
-                                    .align(androidx.compose.ui.Alignment.BottomEnd)
-                                    .navigationBarsPadding()
-                                    .padding(
-                                        bottom = if (showBottomBar) 82.dp else 18.dp,
-                                        end = 16.dp
-                                    ),
-                                onOpenVpnSettings = {
-                                    selectedAnime = null
-                                    openSettingsWith(com.example.ui.screens.SettingsCategory.VPN_NETWORK)
-                                }
+                        // Shared bottom-right overlay stack: Miruro verification pill above Floating VPN Indicator
+                        FloatingStatusOverlayStack(
+                            bottomMargin = if (showBottomBar) {
+                                FloatingOverlayLayout.BottomMarginWithBar
+                            } else {
+                                FloatingOverlayLayout.BottomMarginNoBar
+                            },
+                            modifier = Modifier.align(Alignment.BottomEnd)
+                        ) {
+                            GlobalMiruroVerificationIndicator(
+                                state = globalVerificationState,
+                                isVisible = globalVerificationVisible,
+                                lastError = globalVerificationError,
+                                onOpenVerification = { globalVerificationManager.requestManualVerification() },
+                                onRetry = { globalVerificationManager.retryVerification() }
                             )
+
+                            if (showVpnQuickAccess && currentTab != NavTab.SETTINGS) {
+                                FloatingVpnIndicator(
+                                    onOpenVpnSettings = {
+                                        selectedAnime = null
+                                        openSettingsWith(com.example.ui.screens.SettingsCategory.VPN_NETWORK)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
-
-            // Global floating Miruro verification pill (accessible across Home, Search, Details)
-            GlobalMiruroVerificationIndicator(
-                state = globalVerificationState,
-                isVisible = globalVerificationVisible,
-                lastError = globalVerificationError,
-                onOpenVerification = { globalVerificationManager.requestManualVerification() },
-                onRetry = { globalVerificationManager.retryVerification() },
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 60.dp, start = 16.dp, end = 16.dp)
-            )
         }
+    }
+
+    // One-time HiAnime provider prompt for returning users upgrading from earlier versions
+    if (showHiAnimeMigrationPrompt) {
+        AlertDialog(
+            onDismissRequest = {
+                OnboardingPreferences.markHiAnimePromptHandled(context)
+                showHiAnimeMigrationPrompt = false
+            },
+            title = {
+                Text(
+                    text = "Add HiAnime provider?",
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "HiAnime is an optional additional anime provider you can enable alongside Miruro in Home, Search, and filters. Miruro stays your primary Home provider either way, and you can change this anytime in Settings."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        providerManager.setHiAnimeEnabled(true)
+                        OnboardingPreferences.markHiAnimePromptHandled(context)
+                        showHiAnimeMigrationPrompt = false
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("migration_hianime_enable_button")
+                ) {
+                    Text("Enable HiAnime", fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.22f)
+                    ) {
+                        Text(
+                            text = "Recommended",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        providerManager.setHiAnimeEnabled(false)
+                        OnboardingPreferences.markHiAnimePromptHandled(context)
+                        showHiAnimeMigrationPrompt = false
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("migration_hianime_disable_button")
+                ) {
+                    Text("Keep disabled")
+                }
+            },
+            modifier = Modifier.testTag("migration_hianime_dialog")
+        )
     }
 
     // Single app-level Miruro GeckoView verification dialog (shared by Home, Search, Details, Player)

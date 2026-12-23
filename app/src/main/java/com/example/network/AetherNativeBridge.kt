@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -21,6 +22,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 
 class AetherNativeBridge(private val context: Context) {
 
@@ -38,6 +40,93 @@ class AetherNativeBridge(private val context: Context) {
         private val SENSITIVE_ARG_FLAGS = setOf("--access-secret", "--access-token")
         private val PROXY_URL_ARG_FLAGS = setOf("--handshake-via", "--upstream")
         private val URL_CREDS_REGEX = Regex("(socks5h?|https?)://([^/@\\s]+)@", RegexOption.IGNORE_CASE)
+
+        /**
+         * Reads the ELF header (`e_machine`) of [file] and returns the corresponding Android ABI name,
+         * or `null` if the file does not exist, cannot be read, or is not a recognized ELF binary.
+         */
+        internal fun readElfAbi(file: File): String? {
+            if (!file.exists() || !file.isFile || file.length() < 20L) return null
+            return runCatching {
+                val header = ByteArray(20)
+                val read = RandomAccessFile(file, "r").use { raf ->
+                    raf.read(header)
+                }
+                if (read < 20) return@runCatching null
+                // Verify ELF magic: 0x7F 'E' 'L' 'F'
+                if (header[0] != 0x7F.toByte() ||
+                    header[1] != 'E'.code.toByte() ||
+                    header[2] != 'L'.code.toByte() ||
+                    header[3] != 'F'.code.toByte()
+                ) {
+                    return@runCatching null
+                }
+                val eiData = header[5].toInt() and 0xFF
+                val eMachine = when (eiData) {
+                    1 -> ((header[19].toInt() and 0xFF) shl 8) or (header[18].toInt() and 0xFF) // Little-endian
+                    2 -> ((header[18].toInt() and 0xFF) shl 8) or (header[19].toInt() and 0xFF) // Big-endian
+                    else -> return@runCatching null
+                }
+                when (eMachine) {
+                    183 -> "arm64-v8a"
+                    40 -> "armeabi-v7a"
+                    62 -> "x86_64"
+                    3 -> "x86"
+                    else -> "elf-machine-$eMachine"
+                }
+            }.getOrNull()
+        }
+
+        internal fun resolveHostAbi(osArch: String? = System.getProperty("os.arch")): String {
+            val normalized = osArch.orEmpty().lowercase(Locale.US)
+            return when {
+                normalized.contains("aarch64") || normalized.contains("arm64") -> "arm64-v8a"
+                normalized.contains("arm") -> "armeabi-v7a"
+                normalized.contains("amd64") || normalized.contains("x86_64") || normalized.contains("x64") -> "x86_64"
+                normalized.contains("x86") || normalized.contains("i386") || normalized.contains("i686") -> "x86"
+                else -> "x86_64"
+            }
+        }
+
+        internal fun selectBinaryFromDirectories(
+            directories: List<File>,
+            binaryName: String,
+            supportedAbis: List<String>
+        ): File? {
+            var fallbackReadable: File? = null
+            for (dir in directories) {
+                val candidate = File(dir, binaryName)
+                if (!candidate.exists() || !candidate.isFile || candidate.length() <= 0L) continue
+                val elfAbi = readElfAbi(candidate)
+                if (elfAbi != null && elfAbi in supportedAbis) {
+                    return candidate
+                }
+                if (fallbackReadable == null && elfAbi == null) {
+                    // Preserve compatibility with non-ELF placeholder files in unit tests
+                    fallbackReadable = candidate
+                }
+            }
+            return fallbackReadable
+        }
+
+        internal fun listPackagedAbis(apkPath: String?, binaryName: String): List<String> {
+            if (apkPath.isNullOrBlank()) return emptyList()
+            val apkFile = File(apkPath)
+            if (!apkFile.exists() || !apkFile.isFile) return emptyList()
+            return runCatching {
+                ZipFile(apkFile).use { zip ->
+                    val suffix = "/$binaryName"
+                    zip.entries().asSequence()
+                        .map { it.name }
+                        .filter { it.startsWith("lib/") && it.endsWith(suffix) }
+                        .map { it.removePrefix("lib/").removeSuffix(suffix) }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                        .sorted()
+                        .toList()
+                }
+            }.getOrDefault(emptyList())
+        }
     }
 
     private val isRunning = AtomicBoolean(false)
@@ -72,55 +161,77 @@ class AetherNativeBridge(private val context: Context) {
         refreshBinaries()
     }
 
+    private fun getSupportedAbis(): List<String> {
+        val reported = Build.SUPPORTED_ABIS?.filter { !it.isNullOrBlank() }.orEmpty()
+        return if (reported.isNotEmpty()) {
+            reported
+        } else {
+            listOf(resolveHostAbi())
+        }
+    }
+
+    private fun isUsableBinary(file: File?, supportedAbis: List<String>): Boolean {
+        if (file == null || !file.exists() || !file.isFile || file.length() <= 0L) return false
+        val elfAbi = readElfAbi(file) ?: return false
+        return elfAbi in supportedAbis
+    }
+
     fun refreshBinaries() {
         try {
+            val supportedAbis = getSupportedAbis()
+
+            // Re-validate cached handles so deleted/empty/wrong-ABI binaries are never reused
+            if (!isUsableBinary(binaryFile, supportedAbis)) {
+                binaryFile = null
+            }
+            if (!isUsableBinary(psiphonFile, supportedAbis)) {
+                psiphonFile = null
+            }
+
             val candidates = mutableListOf<File>()
-            context.applicationInfo?.nativeLibraryDir?.let { nativeDir ->
-                candidates.add(File(nativeDir))
+            val nativeLibDirPath = context.applicationInfo?.nativeLibraryDir
+            if (!nativeLibDirPath.isNullOrBlank()) {
+                candidates.add(File(nativeLibDirPath))
             }
             candidates.add(context.filesDir)
 
-            // Fallback lookup for local JVM / Robolectric unit tests
-            val hostAbi = if (System.getProperty("os.arch")?.contains("aarch64") == true ||
-                System.getProperty("os.arch")?.contains("arm64") == true
-            ) {
-                "arm64-v8a"
-            } else {
-                "x86_64"
-            }
-            val preferredAbis = buildList {
-                if (Build.SUPPORTED_ABIS.isNotEmpty()) {
-                    addAll(Build.SUPPORTED_ABIS)
-                }
+            // Fallback lookup for local JVM / Robolectric unit tests (never hardcode arm64-v8a)
+            val hostAbi = resolveHostAbi()
+            val jvmLookupAbis = buildList {
+                addAll(supportedAbis)
                 if (!contains(hostAbi)) add(hostAbi)
-                if (!contains("arm64-v8a")) add("arm64-v8a")
-                if (!contains("x86_64")) add("x86_64")
+                for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86_64")) {
+                    if (!contains(abi)) add(abi)
+                }
             }
-            for (abi in preferredAbis) {
+            for (abi in jvmLookupAbis) {
                 candidates.add(File("src/main/jniLibs/$abi"))
                 candidates.add(File("app/src/main/jniLibs/$abi"))
             }
 
-            for (dir in candidates) {
-                if (binaryFile == null) {
-                    val soFile = File(dir, "libaether.so")
-                    if (soFile.exists() && soFile.length() > 0L) {
-                        if (!soFile.canExecute()) {
-                            runCatching { soFile.setExecutable(true) }
-                        }
-                        binaryFile = soFile
+            val effectiveAcceptedAbis = if (!nativeLibDirPath.isNullOrBlank() && File(nativeLibDirPath).isDirectory) {
+                supportedAbis
+            } else {
+                jvmLookupAbis
+            }
+
+            if (binaryFile == null) {
+                val chosen = selectBinaryFromDirectories(candidates, "libaether.so", effectiveAcceptedAbis)
+                if (chosen != null) {
+                    if (!chosen.canExecute()) {
+                        runCatching { chosen.setExecutable(true) }
                     }
+                    binaryFile = chosen
                 }
-                if (psiphonFile == null) {
-                    val ptFile = File(dir, "libpsiphon.so")
-                    if (ptFile.exists() && ptFile.length() > 0L) {
-                        if (!ptFile.canExecute()) {
-                            runCatching { ptFile.setExecutable(true) }
-                        }
-                        psiphonFile = ptFile
+            }
+            if (psiphonFile == null) {
+                val chosen = selectBinaryFromDirectories(candidates, "libpsiphon.so", effectiveAcceptedAbis)
+                if (chosen != null) {
+                    if (!chosen.canExecute()) {
+                        runCatching { chosen.setExecutable(true) }
                     }
+                    psiphonFile = chosen
                 }
-                if (binaryFile != null && psiphonFile != null) break
             }
         } catch (e: Exception) {
             Log.w(TAG, "Aether binary discovery warning: ${e.message}")
@@ -129,7 +240,8 @@ class AetherNativeBridge(private val context: Context) {
 
     fun isLibraryLoaded(): Boolean {
         if (testSimulationMode) return true
-        if (binaryFile == null) refreshBinaries()
+        val supportedAbis = getSupportedAbis()
+        if (!isUsableBinary(binaryFile, supportedAbis)) refreshBinaries()
         return binaryFile?.let { it.exists() && it.length() > 0L } == true
     }
 
@@ -221,9 +333,43 @@ class AetherNativeBridge(private val context: Context) {
             return
         }
 
+        val supportedAbis = getSupportedAbis()
+        val nativeDirStr = context.applicationInfo?.nativeLibraryDir
+        val selectedAetherAbi = discoveredAether?.let { readElfAbi(it) } ?: "unknown"
+        val selectedPsiphonAbi = discoveredPsiphon?.let { readElfAbi(it) } ?: "none"
+        onCoreLog(
+            createCoreLogEntry(
+                "[*] ABI check: device=${supportedAbis.joinToString(",")} nativeDir=${nativeDirStr ?: "n/a"} " +
+                    "aether=${discoveredAether?.name ?: "missing"}($selectedAetherAbi, ${discoveredAether?.length() ?: 0L}B) " +
+                    "psiphon=${discoveredPsiphon?.name ?: "missing"}($selectedPsiphonAbi, ${discoveredPsiphon?.length() ?: 0L}B)",
+                isError = false,
+                level = "INFO"
+            )
+        )
+        val primaryDeviceAbi = supportedAbis.firstOrNull()
+        if (discoveredAether != null &&
+            primaryDeviceAbi != null &&
+            selectedAetherAbi != "unknown" &&
+            selectedAetherAbi != primaryDeviceAbi
+        ) {
+            val packagedAbis = listPackagedAbis(context.applicationInfo?.sourceDir, "libaether.so")
+            onCoreLog(
+                createCoreLogEntry(
+                    "[!] ABI mismatch: loaded $selectedAetherAbi binary on $primaryDeviceAbi device " +
+                        "(packaged ABIs: ${packagedAbis.ifEmpty { listOf("unknown") }.joinToString(",")}). " +
+                        "If upgraded from a different ABI APK, uninstall and reinstall the matching or Universal APK.",
+                    isError = false,
+                    level = "WARN"
+                )
+            )
+        }
+
         if (discoveredAether == null || !discoveredAether.exists()) {
             isRunning.set(false)
-            val errMsg = "Aether native binary (libaether.so) not found in nativeLibraryDir"
+            val packagedAbis = listPackagedAbis(context.applicationInfo?.sourceDir, "libaether.so")
+            val errMsg = "Aether native binary (libaether.so) not found for device ABIs " +
+                "${supportedAbis.joinToString(",")} (nativeLibraryDir=${nativeDirStr ?: "n/a"}, " +
+                "packaged=${packagedAbis.ifEmpty { listOf("none") }.joinToString(",")})"
             onCoreLog(createCoreLogEntry("[-] $errMsg", isError = true, level = "ERROR"))
             onStateChanged(
                 VpnState.ERROR,
@@ -236,7 +382,7 @@ class AetherNativeBridge(private val context: Context) {
 
         if (!discoveredAether.canExecute() && !runCatching { discoveredAether.setExecutable(true) }.getOrDefault(false)) {
             isRunning.set(false)
-            val errMsg = "Aether native binary is not executable: ${discoveredAether.absolutePath}"
+            val errMsg = "Aether native binary is not executable: ${discoveredAether.absolutePath} (abi=$selectedAetherAbi)"
             onCoreLog(createCoreLogEntry("[-] $errMsg", isError = true, level = "ERROR"))
             onStateChanged(
                 VpnState.ERROR,
@@ -268,6 +414,7 @@ class AetherNativeBridge(private val context: Context) {
             var lastErrorLine: String? = null
             var providerConnected = false
             var apiConnected = false
+            val timedOut = AtomicBoolean(false)
 
             try {
                 val pb = ProcessBuilder(mapped.commandArgs)
@@ -293,6 +440,7 @@ class AetherNativeBridge(private val context: Context) {
                 watchdogJob = coroutineScope.launch(Dispatchers.IO) {
                     delay(startupDeadlineSecs * 1000L)
                     if (!providerConnected && isRunning.get() && !isStopping.get()) {
+                        timedOut.set(true)
                         val timeoutMsg = lastErrorLine
                             ?: "Aether tunnel startup timed out after ${startupDeadlineSecs}s without establishing SOCKS5 proxy"
                         onCoreLog(createCoreLogEntry("[-] $timeoutMsg", isError = true, level = "ERROR"))
@@ -433,7 +581,7 @@ class AetherNativeBridge(private val context: Context) {
                 isRunning.set(false)
                 aetherProcess = null
 
-                if (!isStopping.get()) {
+                if (!isStopping.get() && !timedOut.get()) {
                     val failureDetail = lastErrorLine ?: "Aether core process terminated unexpectedly (exit code $exitCode)"
                     onCoreLog(
                         createCoreLogEntry(
@@ -453,7 +601,7 @@ class AetherNativeBridge(private val context: Context) {
                 watchdogJob?.cancel()
                 isRunning.set(false)
                 aetherProcess = null
-                if (!isStopping.get()) {
+                if (!isStopping.get() && !timedOut.get()) {
                     val errMsg = "Failed to execute Aether native binary: ${e.message ?: e.javaClass.simpleName}"
                     onCoreLog(createCoreLogEntry("[-] $errMsg", isError = true, level = "ERROR"))
                     onStateChanged(

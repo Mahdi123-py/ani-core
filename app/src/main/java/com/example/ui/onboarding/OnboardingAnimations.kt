@@ -394,7 +394,7 @@ fun MultiProviderAnimation(
                                     text = when (idx) {
                                         0 -> "Browser-verified streaming & search"
                                         1 -> "Bangumi ratings, synopsis & schedule"
-                                        else -> "Legacy source, off by default"
+                                        else -> "Optional extra source (Recommended)"
                                     },
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1453,4 +1453,189 @@ private fun AetherNodeCard(
         }
     }
 }
+
+/**
+ * Dedicated HiAnime onboarding slide — minimal animation showing Miruro staying primary
+ * while HiAnime joins cleanly as an optional additional source.
+ */
+@Composable
+fun HiAnimeProviderAnimation(
+    isActive: Boolean,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.secondary
+    val outline = MaterialTheme.colorScheme.outlineVariant
+
+    val enter = remember { Animatable(if (reducedMotion) 1f else 0f) }
+    LaunchedEffect(isActive, reducedMotion) {
+        if (reducedMotion) {
+            enter.snapTo(1f)
+        } else if (isActive) {
+            enter.snapTo(0f)
+            enter.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
+        }
+    }
+
+    val pulse = if (reducedMotion) {
+        0.5f
+    } else {
+        val inf = rememberInfiniteTransition(label = "hianime_pulse")
+        inf.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "hianime_pulse_val"
+        ).value
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(210.dp)
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
+    ) {
+        // Primary Miruro card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .graphicsLayer {
+                    alpha = enter.value
+                    translationY = (1f - enter.value) * -12f
+                }
+                .border(1.dp, AniCliGreen.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AniCliGreen.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VideoLibrary,
+                        contentDescription = null,
+                        tint = AniCliGreen,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Miruro",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Primary Home & streaming source",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = AniCliGreen.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = "Primary",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AniCliGreen,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        // Subtle connector dot
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(primary.copy(alpha = 0.35f + 0.45f * pulse))
+        )
+
+        // Optional HiAnime card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .graphicsLayer {
+                    val s = ((enter.value - 0.16f) / 0.84f).coerceIn(0f, 1f)
+                    alpha = s
+                    translationY = (1f - s) * 14f
+                }
+                .border(
+                    width = 1.dp,
+                    color = primary.copy(alpha = 0.35f + 0.25f * pulse),
+                    shape = RoundedCornerShape(16.dp)
+                )
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(secondary.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        tint = secondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "HiAnime",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Optional extra Home & search source",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = primary.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = "Recommended",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = primary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
 

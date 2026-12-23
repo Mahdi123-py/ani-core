@@ -55,7 +55,9 @@ class SearchStatePreservationTest {
 
     @Before
     fun setUp() {
-        OnboardingPreferences.markCompleted(ApplicationProvider.getApplicationContext())
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        OnboardingPreferences.markCompleted(context)
+        OnboardingPreferences.markHiAnimePromptHandled(context)
     }
 
     private class FakeSearchRepository(

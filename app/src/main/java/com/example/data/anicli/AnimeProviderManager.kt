@@ -34,6 +34,14 @@ class AnimeProviderManager internal constructor(
         _isHiAnimeEnabled.value = enabled
     }
 
+    /**
+     * Returns `true` when the user has already explicitly saved a HiAnime preference
+     * (either via onboarding or Settings), `false` if no choice has been recorded yet.
+     */
+    fun hasExplicitHiAnimeChoice(): Boolean {
+        return prefs?.contains(KEY_HIANIME_ENABLED) == true
+    }
+
     fun isProviderEnabled(source: AnimeSource): Boolean = when (source) {
         AnimeSource.ANIMEKO -> true
         AnimeSource.MIRURO -> isMiruroEnabled

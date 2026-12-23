@@ -71,6 +71,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.example.data.anicli.AnimeProviderManager
 import com.example.network.AniCoreNetworkManager
 import com.example.ui.components.DonationAddressRow
 import com.example.ui.screens.settings.DonationCatalog
@@ -96,8 +97,15 @@ val aniCoreOnboardingSlides = listOf(
         id = "providers",
         eyebrow = "Discovery",
         title = "Discover Across Sources",
-        subtitle = "Search Miruro by default alongside Animeko's Bangumi catalog and release schedule. You can optionally enable legacy HiAnime anytime in Settings.",
+        subtitle = "Miruro is your primary Home and streaming provider, paired with Animeko's Bangumi catalog and release schedule. You can also add HiAnime next or anytime in Settings.",
         note = "Source availability and results depend on each provider."
+    ),
+    OnboardingSlide(
+        id = "hianime",
+        eyebrow = "Additional Provider",
+        title = "Add HiAnime",
+        subtitle = "HiAnime is an optional additional anime provider you can include alongside Miruro in supported Home sections, Search, and provider filters.",
+        note = "Miruro stays your primary Home provider either way. Change this anytime in Settings → Sources & Providers."
     ),
     OnboardingSlide(
         id = "player",
@@ -158,6 +166,7 @@ fun OnboardingScreen(
     fun finishOnboarding() {
         if (!isReplay) {
             OnboardingPreferences.markCompleted(context)
+            OnboardingPreferences.markHiAnimePromptHandled(context)
         }
         onFinished()
     }
@@ -262,6 +271,7 @@ fun OnboardingScreen(
                     when (slide.id) {
                         "welcome" -> WelcomeLogoAnimation(isActive = isCurrent, reducedMotion = reducedMotion)
                         "providers" -> MultiProviderAnimation(isActive = isCurrent, reducedMotion = reducedMotion)
+                        "hianime" -> HiAnimeProviderAnimation(isActive = isCurrent, reducedMotion = reducedMotion)
                         "player" -> PlayerControlsAnimation(isActive = isCurrent, reducedMotion = reducedMotion)
                         "downloads" -> OfflineDownloadAnimation(isActive = isCurrent, reducedMotion = reducedMotion)
                         "ai_translation" -> AiTranslationAnimation(isActive = isCurrent, reducedMotion = reducedMotion)
@@ -317,6 +327,14 @@ fun OnboardingScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                             textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth(0.9f)
+                        )
+                    }
+
+                    if (slide.id == "hianime") {
+                        Spacer(Modifier.height(14.dp))
+                        HiAnimeOnboardingExtras(
+                            isReplay = isReplay,
+                            modifier = Modifier.fillMaxWidth(0.96f)
                         )
                     }
 
@@ -430,6 +448,159 @@ fun OnboardingScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun HiAnimeOnboardingExtras(
+    isReplay: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val providerManager = remember(context) { AnimeProviderManager.getInstance(context) }
+    val hiAnimeEnabled by providerManager.isHiAnimeEnabled.collectAsState()
+    var replayPreviewSelection by remember { mutableStateOf<Boolean?>(null) }
+    val selectedEnabled = if (isReplay) (replayPreviewSelection ?: hiAnimeEnabled) else hiAnimeEnabled
+
+    fun applyChoice(enable: Boolean) {
+        if (isReplay) {
+            replayPreviewSelection = enable
+        } else {
+            providerManager.setHiAnimeEnabled(enable)
+            OnboardingPreferences.markHiAnimePromptHandled(context)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "Would you like to enable HiAnime as an extra provider?",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Primary recommended option
+            val enableModifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .testTag("onboarding_hianime_enable_button")
+            if (selectedEnabled) {
+                Button(
+                    onClick = { applyChoice(true) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = enableModifier
+                ) {
+                    Text(
+                        text = "Enable HiAnime",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.22f)
+                    ) {
+                        Text(
+                            text = "Recommended",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            } else {
+                FilledTonalButton(
+                    onClick = { applyChoice(true) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = enableModifier
+                ) {
+                    Text(
+                        text = "Enable HiAnime",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = "Recommended",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            // Secondary option
+            val disableModifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("onboarding_hianime_disable_button")
+            if (!selectedEnabled) {
+                FilledTonalButton(
+                    onClick = { applyChoice(false) },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ),
+                    modifier = disableModifier
+                ) {
+                    Text(
+                        text = "Keep HiAnime disabled",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { applyChoice(false) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = disableModifier
+                ) {
+                    Text(
+                        text = "Keep HiAnime disabled",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Text(
+                text = if (isReplay) {
+                    "Preview only: replaying the tour will not change your saved HiAnime setting in Settings."
+                } else if (selectedEnabled) {
+                    "HiAnime is enabled. It will load alongside Miruro in Home and Search."
+                } else {
+                    "HiAnime stays off. Ani-Core will skip HiAnime requests and hide its sections and filters."
+                },
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }

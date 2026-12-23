@@ -31,7 +31,7 @@ object CoreVersionInfo {
     val AETHER_VERSION: String get() = AetherNativeBridge.AETHER_VERSION
     val AETHER_COMMIT: String get() = AetherNativeBridge.AETHER_COMMIT
     const val PSIPHON_VERSION_NOTE = "Built with go1.26.11 (upstream release tag not embedded in binary)"
-    const val SUPPORTED_ABIS = "arm64-v8a, x86_64"
+    const val SUPPORTED_ABIS = "arm64-v8a, armeabi-v7a, x86_64"
 
     // Core media, networking, persistence & UI libraries (synced with gradle/libs.versions.toml)
     const val MEDIA3_VERSION = "1.5.1"
@@ -83,10 +83,10 @@ object CoreVersionInfo {
                 notes = "Adapted from open-ani/animeko (AGPL-3.0); supplies catalog metadata, ratings, descriptions, and schedules."
             ),
             ComponentEntry(
-                name = "HiAnime (Legacy)",
-                role = "Optional Content Provider",
+                name = "HiAnime",
+                role = "Optional Additional Provider (Recommended)",
                 version = HIANIME_ENGINE,
-                notes = "Disabled by default in Settings -> Sources & Providers."
+                notes = "Can be enabled during onboarding or toggled anytime in Settings -> Sources & Providers."
             ),
             ComponentEntry(
                 name = "Mozilla GeckoView",

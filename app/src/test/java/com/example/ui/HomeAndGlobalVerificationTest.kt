@@ -82,8 +82,8 @@ class HomeAndGlobalVerificationTest {
                 OnboardingScreen(onFinished = {}, isReplay = false)
             }
         }
-        // Jump to slide 7 (index 6: aether)
-        repeat(6) {
+        // Jump to slide 8 (index 7: aether)
+        repeat(7) {
             composeTestRule.onNodeWithTag("onboarding_next_button").performClick()
             composeTestRule.waitForIdle()
         }
@@ -124,7 +124,7 @@ class HomeAndGlobalVerificationTest {
                 OnboardingScreen(onFinished = {}, isReplay = true)
             }
         }
-        repeat(6) {
+        repeat(7) {
             composeTestRule.onNodeWithTag("onboarding_next_button").performClick()
             composeTestRule.waitForIdle()
         }

@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.CoreVersionInfo
+import com.example.data.anicli.AnimeProviderManager
 import com.example.ui.screens.settings.AboutSettingsPage
 import com.example.ui.screens.settings.HelpSettingsPage
 import com.example.ui.theme.AnimekoTheme
@@ -37,6 +38,8 @@ class OnboardingAndDocsTest {
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         OnboardingPreferences.reset(context)
+        context.getSharedPreferences(AnimeProviderManager.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        AnimeProviderManager.resetForTesting()
         context.getSharedPreferences("animeko_settings", Context.MODE_PRIVATE).edit().clear().commit()
     }
 
@@ -73,13 +76,14 @@ class OnboardingAndDocsTest {
         // Slide 1
         composeTestRule.onNodeWithTag("onboarding_slide_title_welcome").assertIsDisplayed()
         composeTestRule.onNodeWithText("Meet Ani-Core").assertIsDisplayed()
-        composeTestRule.onNodeWithText("1 / 8").assertIsDisplayed()
+        composeTestRule.onNodeWithText("1 / 9").assertIsDisplayed()
         composeTestRule.onNodeWithTag("onboarding_previous_button").assertDoesNotExist()
 
-        // Walk through all 8 slides using Next
+        // Walk through all 9 slides using Next
         val expectedTitles = listOf(
             "welcome" to "Meet Ani-Core",
             "providers" to "Discover Across Sources",
+            "hianime" to "Add HiAnime",
             "player" to "Watch Your Way",
             "downloads" to "Download & Watch Offline",
             "ai_translation" to "AI Subtitle Translation",
@@ -91,7 +95,7 @@ class OnboardingAndDocsTest {
         expectedTitles.forEachIndexed { index, (id, title) ->
             composeTestRule.onNodeWithTag("onboarding_slide_title_$id").assertIsDisplayed()
             composeTestRule.onNodeWithText(title).assertIsDisplayed()
-            composeTestRule.onNodeWithText("${index + 1} / 8").assertIsDisplayed()
+            composeTestRule.onNodeWithText("${index + 1} / 9").assertIsDisplayed()
 
             // Verify no fabricated Intro/Outro Skip claim exists on any slide
             assertTrue(
@@ -124,6 +128,7 @@ class OnboardingAndDocsTest {
 
         assertTrue(finished)
         assertFalse(OnboardingPreferences.shouldShowOnboarding(context))
+        assertTrue(OnboardingPreferences.isHiAnimePromptHandled(context))
     }
 
     @Test

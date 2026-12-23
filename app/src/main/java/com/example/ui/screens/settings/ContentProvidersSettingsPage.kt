@@ -372,7 +372,7 @@ fun ContentProvidersSettingsPage(
                 }
             }
 
-            SectionHeader(title = "Optional Legacy Sources")
+            SectionHeader(title = "Additional Sources")
 
             GlassPanel(
                 shape = RoundedCornerShape(18.dp),
@@ -399,14 +399,14 @@ fun ContentProvidersSettingsPage(
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text(
-                                    text = "HiAnime (Legacy)",
+                                    text = "HiAnime",
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 14.sp,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "Optional ${AnimeProviderManager.HIANIME_ENGINE_VERSION} provider. Disabled by default; enable to include HiAnime in search results and filters.",
+                                    text = "Optional additional provider (Recommended) • ${AnimeProviderManager.HIANIME_ENGINE_VERSION}. Miruro stays your primary Home provider either way.",
                                     fontSize = 12.sp,
                                     lineHeight = 16.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -432,9 +432,9 @@ fun ContentProvidersSettingsPage(
                     ) {
                         Text(
                             text = if (hiAnimeEnabled) {
-                                "HiAnime is active. Both Miruro and HiAnime appear separately in Search without merging entries across providers. Turning this off will not interrupt an active playback session."
+                                "HiAnime is active. It appears alongside Miruro in supported Home sections, Search, and provider filters without merging entries across providers. Turning this off will not interrupt an active playback session."
                             } else {
-                                "HiAnime is off. No HiAnime searches, background requests, or search filters are active. Saved HiAnime items in your library remain accessible."
+                                "HiAnime is off. No HiAnime Home sections, searches, background requests, or provider filters are active. Saved HiAnime items in your library remain accessible."
                             },
                             fontSize = 11.5.sp,
                             lineHeight = 15.5.sp,
