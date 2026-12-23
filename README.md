@@ -23,17 +23,17 @@
 ## 📖 Table of Contents
 
 - [Project Overview](#-project-overview)
-- [App Identity](#app-identity)
-- [Features](#features)
-- [Architecture and Project Structure](#architecture-and-project-structure)
-- [Installation and Setup](#installation-and-setup)
-- [Build Commands](#build-commands)
+- [App Identity](#-app-identity)
+- [Features](#-features)
+- [Architecture and Project Structure](#-architecture-and-project-structure)
+- [Installation and Setup](#-installation-and-setup)
+- [Build Commands](#-build-commands)
 - [Build Outputs](#build-outputs)
-- [Configuration and Usage](#configuration-and-usage)
-- [Troubleshooting and Known Limitations](#troubleshooting-and-known-limitations)
-- [License](#license)
-- [Disclaimer](#disclaimer)
-- [Upstream Projects & Attribution](#upstream-projects-attribution)
+- [Configuration and Usage](#-configuration-and-usage)
+- [Troubleshooting and Known Limitations](#-troubleshooting-and-known-limitations)
+- [License](#-license)
+- [Disclaimer](#-disclaimer)
+- [Upstream Projects & Attribution](#-upstream-projects-attribution)
 
 ---
 
