@@ -32,8 +32,8 @@
 - [Configuration and Usage](#configuration-and-usage)
 - [Troubleshooting and Known Limitations](#troubleshooting-and-known-limitations)
 - [License](#license)
-- [Upstream Projects & Attribution](#upstream-projects--attribution)
 - [Disclaimer](#disclaimer)
+- [Upstream Projects & Attribution](#upstream-projects-attribution)
 
 ---
 
