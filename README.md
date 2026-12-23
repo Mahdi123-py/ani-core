@@ -49,7 +49,7 @@
 | Project / Folder Name | `AniCore` |
 | Namespace | `com.example` |
 | Application ID | `com.aistudio.anicore.uepbnw` |
-| Version | `1.0` (`versionCode = 1`) |
+| Version | `1.0.2` |
 | Min / Target / Compile SDK | `24` / `36` / `36` |
 | Supported ABIs | `arm64-v8a`, `armeabi-v7a`, `x86_64` |
 | UI Locale | English (`en`), LTR |
