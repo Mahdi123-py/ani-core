@@ -48,12 +48,32 @@ class AniCliService(
         private const val STREAM_CHUNK_BYTES = 64 * 1024
         private const val PROGRESS_EMIT_INTERVAL_MS = 350L
         private const val META_SYNC_INTERVAL_MS = 1000L
-        private const val HLS_PIPELINE_CONCURRENCY = 4
+        private const val HLS_PIPELINE_CONCURRENCY = 2
+        internal const val MAX_SUBTITLE_BYTES = 16L * 1024L * 1024L
+
+        internal fun readBoundedUtf8(
+            input: java.io.InputStream,
+            maxBytes: Long = MAX_SUBTITLE_BYTES
+        ): String {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw java.io.IOException("Subtitle response exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MB)")
+                }
+                out.write(buf, 0, read)
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
     }
 
     private data class FetchedHlsSegment(
-        val videoBytes: ByteArray,
-        val audioBytes: ByteArray?
+        val videoFile: java.io.File,
+        val audioFile: java.io.File?
     )
 
     suspend fun search(query: String): List<AnimeItem> = withContext(Dispatchers.IO) {
@@ -1636,205 +1656,258 @@ class AniCliService(
         }
 
         if (completedSegments < totalSegments) {
-            BufferedOutputStream(
-                java.io.FileOutputStream(tempFile, completedSegments > 0),
-                STREAM_IO_BUFFER_BYTES
-            ).use { out ->
-                // Write initialization map segment if starting from segment 0
-                if (completedSegments == 0 && !parsed.initSegmentUrl.isNullOrBlank()) {
-                    if (isPaused()) {
-                        throw DownloadPausedException("Download paused before init segment")
+            val segTempDir = java.io.File(tempFile.parentFile, "${tempFile.name}.segs")
+            if (segTempDir.exists()) {
+                segTempDir.deleteRecursively()
+            }
+            segTempDir.mkdirs()
+
+            try {
+                BufferedOutputStream(
+                    java.io.FileOutputStream(tempFile, completedSegments > 0),
+                    STREAM_IO_BUFFER_BYTES
+                ).use { out ->
+                    // Stream initialization map segment if starting from segment 0
+                    if (completedSegments == 0 && !parsed.initSegmentUrl.isNullOrBlank()) {
+                        if (isPaused()) {
+                            throw DownloadPausedException("Download paused before init segment")
+                        }
+                        if (isCancelled()) {
+                            out.close()
+                            tempFile.delete()
+                            metaFile.delete()
+                            throw java.util.concurrent.CancellationException("Download canceled")
+                        }
+                        val initFile = java.io.File(segTempDir, "init.seg")
+                        try {
+                            fetchSegmentToFileWithRetries(
+                                client = streamClient,
+                                request = buildReq(parsed.initSegmentUrl),
+                                targetFile = initFile,
+                                maxRetries = 5,
+                                isPaused = isPaused,
+                                isCancelled = isCancelled
+                            )
+                            val initBytesWritten = appendFileToStream(initFile, out)
+                            out.flush()
+                            totalBytesWritten += initBytesWritten
+                            sessionBytes += initBytesWritten
+                        } finally {
+                            initFile.delete()
+                        }
                     }
-                    if (isCancelled()) {
-                        out.close()
-                        tempFile.delete()
-                        metaFile.delete()
-                        throw java.util.concurrent.CancellationException("Download canceled")
-                    }
-                    val initBytes = fetchSegmentWithRetries(
-                        client = streamClient,
-                        request = buildReq(parsed.initSegmentUrl),
-                        maxRetries = 5,
-                        isPaused = isPaused,
-                        isCancelled = isCancelled
-                    )
-                    out.write(initBytes)
-                    out.flush()
-                    totalBytesWritten += initBytes.size
-                    sessionBytes += initBytes.size
-                }
 
-                var committedSegments = completedSegments
-                var lastMetaSyncTimeMs = startTimeMs
+                    var committedSegments = completedSegments
+                    var lastMetaSyncTimeMs = startTimeMs
 
-                try {
-                    coroutineScope {
-                        val pending = ArrayDeque<Pair<Int, kotlinx.coroutines.Deferred<FetchedHlsSegment>>>()
-                        var nextToSchedule = completedSegments
+                    try {
+                        coroutineScope {
+                            val pending = ArrayDeque<Pair<Int, kotlinx.coroutines.Deferred<FetchedHlsSegment>>>()
+                            var nextToSchedule = completedSegments
 
-                        fun scheduleNextBatch() {
-                            while (pending.size < HLS_PIPELINE_CONCURRENCY &&
-                                nextToSchedule < totalSegments &&
-                                !isPaused() &&
-                                !isCancelled()
-                            ) {
-                                val idx = nextToSchedule++
-                                val deferred = async(Dispatchers.IO) {
-                                    val videoTask = async(Dispatchers.IO) {
-                                        val rawVideo = fetchSegmentWithRetries(
-                                            client = streamClient,
-                                            request = buildReq(parsed.segmentUrls[idx]),
-                                            maxRetries = 5,
-                                            isPaused = isPaused,
-                                            isCancelled = isCancelled
-                                        )
-                                        if (aesKeyBytes != null && aesKeyBytes.size == 16) {
-                                            decryptAes128Segment(rawVideo, aesKeyBytes, parsed.keyIvHex, idx)
-                                        } else {
-                                            rawVideo
-                                        }
-                                    }
+                            fun cleanupPendingFiles() {
+                                pending.forEach { it.second.cancel() }
+                            }
 
-                                    val audioTask = if (audioParsed != null && idx < audioParsed.segmentUrls.size) {
-                                        val audioSegUrl = audioParsed.segmentUrls[idx]
-                                        async(Dispatchers.IO) {
-                                            runCatching {
-                                                val rawAudio = fetchSegmentWithRetries(
+                            fun scheduleNextBatch() {
+                                while (pending.size < HLS_PIPELINE_CONCURRENCY &&
+                                    nextToSchedule < totalSegments &&
+                                    !isPaused() &&
+                                    !isCancelled()
+                                ) {
+                                    val idx = nextToSchedule++
+                                    val deferred = async(Dispatchers.IO) {
+                                        val videoTask = async(Dispatchers.IO) {
+                                            val videoTarget = java.io.File(segTempDir, "v_$idx.seg")
+                                            if (aesKeyBytes != null && aesKeyBytes.size == 16) {
+                                                val rawEnc = java.io.File(segTempDir, "v_$idx.enc")
+                                                try {
+                                                    fetchSegmentToFileWithRetries(
+                                                        client = streamClient,
+                                                        request = buildReq(parsed.segmentUrls[idx]),
+                                                        targetFile = rawEnc,
+                                                        maxRetries = 5,
+                                                        isPaused = isPaused,
+                                                        isCancelled = isCancelled
+                                                    )
+                                                    decryptFileAes128(rawEnc, videoTarget, aesKeyBytes, parsed.keyIvHex, idx)
+                                                } finally {
+                                                    rawEnc.delete()
+                                                }
+                                            } else {
+                                                fetchSegmentToFileWithRetries(
                                                     client = streamClient,
-                                                    request = buildReq(audioSegUrl),
+                                                    request = buildReq(parsed.segmentUrls[idx]),
+                                                    targetFile = videoTarget,
                                                     maxRetries = 5,
                                                     isPaused = isPaused,
                                                     isCancelled = isCancelled
                                                 )
-                                                if (audioAesKeyBytes != null && audioAesKeyBytes.size == 16) {
-                                                    decryptAes128Segment(rawAudio, audioAesKeyBytes, audioParsed.keyIvHex, idx)
-                                                } else {
-                                                    rawAudio
-                                                }
-                                            }.getOrElse { ex ->
-                                                if (ex is DownloadPausedException ||
-                                                    ex is java.util.concurrent.CancellationException
-                                                ) {
-                                                    throw ex
-                                                }
-                                                null
                                             }
+                                            videoTarget
                                         }
-                                    } else {
-                                        null
+
+                                        val audioTask = if (audioParsed != null && idx < audioParsed.segmentUrls.size) {
+                                            val audioSegUrl = audioParsed.segmentUrls[idx]
+                                            async(Dispatchers.IO) {
+                                                val audioTarget = java.io.File(segTempDir, "a_$idx.seg")
+                                                runCatching {
+                                                    if (audioAesKeyBytes != null && audioAesKeyBytes.size == 16) {
+                                                        val rawEnc = java.io.File(segTempDir, "a_$idx.enc")
+                                                        try {
+                                                            fetchSegmentToFileWithRetries(
+                                                                client = streamClient,
+                                                                request = buildReq(audioSegUrl),
+                                                                targetFile = rawEnc,
+                                                                maxRetries = 5,
+                                                                isPaused = isPaused,
+                                                                isCancelled = isCancelled
+                                                            )
+                                                            decryptFileAes128(rawEnc, audioTarget, audioAesKeyBytes, audioParsed.keyIvHex, idx)
+                                                        } finally {
+                                                            rawEnc.delete()
+                                                        }
+                                                    } else {
+                                                        fetchSegmentToFileWithRetries(
+                                                            client = streamClient,
+                                                            request = buildReq(audioSegUrl),
+                                                            targetFile = audioTarget,
+                                                            maxRetries = 5,
+                                                            isPaused = isPaused,
+                                                            isCancelled = isCancelled
+                                                        )
+                                                    }
+                                                    audioTarget
+                                                }.getOrElse { ex ->
+                                                    audioTarget.delete()
+                                                    if (ex is DownloadPausedException ||
+                                                        ex is java.util.concurrent.CancellationException
+                                                    ) {
+                                                        throw ex
+                                                    }
+                                                    null
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        }
+
+                                        FetchedHlsSegment(
+                                            videoFile = videoTask.await(),
+                                            audioFile = audioTask?.await()
+                                        )
                                     }
-
-                                    FetchedHlsSegment(
-                                        videoBytes = videoTask.await(),
-                                        audioBytes = audioTask?.await()
-                                    )
+                                    pending.addLast(idx to deferred)
                                 }
-                                pending.addLast(idx to deferred)
                             }
-                        }
-
-                        scheduleNextBatch()
-                        while (pending.isNotEmpty()) {
-                            val (segIdx, deferred) = pending.removeFirst()
-                            if (isPaused()) {
-                                pending.forEach { it.second.cancel() }
-                                out.flush()
-                                writeHlsMeta(committedSegments, totalBytesWritten)
-                                throw DownloadPausedException("Download paused at segment $segIdx/$totalSegments")
-                            }
-                            if (isCancelled()) {
-                                pending.forEach { it.second.cancel() }
-                                out.close()
-                                tempFile.delete()
-                                metaFile.delete()
-                                throw java.util.concurrent.CancellationException("Download canceled")
-                            }
-
-                            val fetched = deferred.await()
-
-                            if (isPaused()) {
-                                pending.forEach { it.second.cancel() }
-                                out.flush()
-                                writeHlsMeta(committedSegments, totalBytesWritten)
-                                throw DownloadPausedException("Download paused at segment $segIdx/$totalSegments")
-                            }
-                            if (isCancelled()) {
-                                pending.forEach { it.second.cancel() }
-                                out.close()
-                                tempFile.delete()
-                                metaFile.delete()
-                                throw java.util.concurrent.CancellationException("Download canceled")
-                            }
-
-                            out.write(fetched.videoBytes)
-                            var writtenNow = fetched.videoBytes.size.toLong()
-                            val audioChunk = fetched.audioBytes
-                            if (audioChunk != null && audioChunk.isNotEmpty()) {
-                                out.write(audioChunk)
-                                writtenNow += audioChunk.size.toLong()
-                            }
-                            totalBytesWritten += writtenNow
-                            sessionBytes += writtenNow
-                            committedSegments = segIdx + 1
-
-                            val now = System.currentTimeMillis()
-                            if (now - lastMetaSyncTimeMs >= META_SYNC_INTERVAL_MS || committedSegments == totalSegments) {
-                                out.flush()
-                                writeHlsMeta(committedSegments, totalBytesWritten)
-                                lastMetaSyncTimeMs = now
-                            }
-
-                            val elapsedSec = ((now - startTimeMs) / 1000.0).coerceAtLeast(0.2)
-                            val speed = (sessionBytes / elapsedSec).toLong()
-                            val avgBytesPerSeg = totalBytesWritten / committedSegments.coerceAtLeast(1)
-                            val estimatedTotalBytes = avgBytesPerSeg * totalSegments
-                            val remainingBytes = (estimatedTotalBytes - totalBytesWritten).coerceAtLeast(0L)
-                            val eta = if (speed > 0L) remainingBytes / speed else -1L
-
-                            onProgress(
-                                totalBytesWritten,
-                                estimatedTotalBytes,
-                                committedSegments,
-                                totalSegments,
-                                speed,
-                                eta
-                            )
 
                             scheduleNextBatch()
+                            while (pending.isNotEmpty()) {
+                                val (segIdx, deferred) = pending.removeFirst()
+                                if (isPaused()) {
+                                    cleanupPendingFiles()
+                                    out.flush()
+                                    writeHlsMeta(committedSegments, totalBytesWritten)
+                                    throw DownloadPausedException("Download paused at segment $segIdx/$totalSegments")
+                                }
+                                if (isCancelled()) {
+                                    cleanupPendingFiles()
+                                    out.close()
+                                    tempFile.delete()
+                                    metaFile.delete()
+                                    throw java.util.concurrent.CancellationException("Download canceled")
+                                }
+
+                                val fetched = deferred.await()
+                                try {
+                                    if (isPaused()) {
+                                        cleanupPendingFiles()
+                                        out.flush()
+                                        writeHlsMeta(committedSegments, totalBytesWritten)
+                                        throw DownloadPausedException("Download paused at segment $segIdx/$totalSegments")
+                                    }
+                                    if (isCancelled()) {
+                                        cleanupPendingFiles()
+                                        out.close()
+                                        tempFile.delete()
+                                        metaFile.delete()
+                                        throw java.util.concurrent.CancellationException("Download canceled")
+                                    }
+
+                                    var writtenNow = appendFileToStream(fetched.videoFile, out)
+                                    val audioFile = fetched.audioFile
+                                    if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
+                                        writtenNow += appendFileToStream(audioFile, out)
+                                    }
+                                    totalBytesWritten += writtenNow
+                                    sessionBytes += writtenNow
+                                    committedSegments = segIdx + 1
+                                } finally {
+                                    fetched.videoFile.delete()
+                                    fetched.audioFile?.delete()
+                                }
+
+                                val now = System.currentTimeMillis()
+                                if (now - lastMetaSyncTimeMs >= META_SYNC_INTERVAL_MS || committedSegments == totalSegments) {
+                                    out.flush()
+                                    writeHlsMeta(committedSegments, totalBytesWritten)
+                                    lastMetaSyncTimeMs = now
+                                }
+
+                                val elapsedSec = ((now - startTimeMs) / 1000.0).coerceAtLeast(0.2)
+                                val speed = (sessionBytes / elapsedSec).toLong()
+                                val avgBytesPerSeg = totalBytesWritten / committedSegments.coerceAtLeast(1)
+                                val estimatedTotalBytes = avgBytesPerSeg * totalSegments
+                                val remainingBytes = (estimatedTotalBytes - totalBytesWritten).coerceAtLeast(0L)
+                                val eta = if (speed > 0L) remainingBytes / speed else -1L
+
+                                onProgress(
+                                    totalBytesWritten,
+                                    estimatedTotalBytes,
+                                    committedSegments,
+                                    totalSegments,
+                                    speed,
+                                    eta
+                                )
+
+                                scheduleNextBatch()
+                            }
                         }
-                    }
-                    out.flush()
-                    writeHlsMeta(committedSegments, totalBytesWritten)
-                } catch (pe: DownloadPausedException) {
-                    out.flush()
-                    writeHlsMeta(committedSegments, totalBytesWritten)
-                    throw pe
-                } catch (ce: java.util.concurrent.CancellationException) {
-                    if (isPaused()) {
                         out.flush()
                         writeHlsMeta(committedSegments, totalBytesWritten)
-                        throw DownloadPausedException("Download paused at segment $committedSegments/$totalSegments")
-                    }
-                    out.close()
-                    tempFile.delete()
-                    metaFile.delete()
-                    throw ce
-                } catch (e: Exception) {
-                    if (isPaused()) {
+                    } catch (pe: DownloadPausedException) {
                         out.flush()
                         writeHlsMeta(committedSegments, totalBytesWritten)
-                        throw DownloadPausedException("Download paused at segment $committedSegments/$totalSegments")
-                    }
-                    if (isCancelled()) {
+                        throw pe
+                    } catch (ce: java.util.concurrent.CancellationException) {
+                        if (isPaused()) {
+                            out.flush()
+                            writeHlsMeta(committedSegments, totalBytesWritten)
+                            throw DownloadPausedException("Download paused at segment $committedSegments/$totalSegments")
+                        }
                         out.close()
                         tempFile.delete()
                         metaFile.delete()
-                        throw java.util.concurrent.CancellationException("Download canceled")
+                        throw ce
+                    } catch (e: Exception) {
+                        if (isPaused()) {
+                            out.flush()
+                            writeHlsMeta(committedSegments, totalBytesWritten)
+                            throw DownloadPausedException("Download paused at segment $committedSegments/$totalSegments")
+                        }
+                        if (isCancelled()) {
+                            out.close()
+                            tempFile.delete()
+                            metaFile.delete()
+                            throw java.util.concurrent.CancellationException("Download canceled")
+                        }
+                        out.flush()
+                        writeHlsMeta(committedSegments, totalBytesWritten)
+                        throw e
                     }
-                    out.flush()
-                    writeHlsMeta(committedSegments, totalBytesWritten)
-                    throw e
                 }
+            } finally {
+                segTempDir.deleteRecursively()
             }
         }
 
@@ -1860,13 +1933,29 @@ class AniCliService(
         return finalized
     }
 
-    private suspend fun fetchSegmentWithRetries(
+    private fun appendFileToStream(source: java.io.File, out: BufferedOutputStream): Long {
+        if (!source.exists()) return 0L
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
+        var total = 0L
+        java.io.FileInputStream(source).use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                out.write(buf, 0, read)
+                total += read
+            }
+        }
+        return total
+    }
+
+    internal suspend fun fetchSegmentToFileWithRetries(
         client: OkHttpClient,
         request: Request,
+        targetFile: java.io.File,
         maxRetries: Int = 5,
         isPaused: () -> Boolean = { false },
         isCancelled: () -> Boolean = { false }
-    ): ByteArray {
+    ): Long {
         var lastError: Exception? = null
         val activeJob = currentCoroutineContext()[Job]
         for (attempt in 1..maxRetries) {
@@ -1884,34 +1973,40 @@ class AniCliService(
                         throw java.io.IOException("Segment HTTP ${resp.code}")
                     }
                     val body = resp.body ?: throw java.io.IOException("Empty segment body")
-                    val contentLen = body.contentLength().toInt()
-                    val initialCapacity = if (contentLen in 1..(16 * 1024 * 1024)) contentLen else STREAM_CHUNK_BYTES
-                    val out = java.io.ByteArrayOutputStream(initialCapacity)
+                    var bytesWritten = 0L
                     val buf = ByteArray(STREAM_CHUNK_BYTES)
-                    body.byteStream().use { input ->
-                        while (true) {
-                            if (isPaused()) {
-                                throw DownloadPausedException("Segment download paused")
+                    targetFile.parentFile?.mkdirs()
+                    BufferedOutputStream(java.io.FileOutputStream(targetFile), STREAM_CHUNK_BYTES).use { out ->
+                        body.byteStream().use { input ->
+                            while (true) {
+                                if (isPaused()) {
+                                    throw DownloadPausedException("Segment download paused")
+                                }
+                                if (isCancelled()) {
+                                    throw java.util.concurrent.CancellationException("Segment download canceled")
+                                }
+                                val read = input.read(buf)
+                                if (read == -1) break
+                                out.write(buf, 0, read)
+                                bytesWritten += read
                             }
-                            if (isCancelled()) {
-                                throw java.util.concurrent.CancellationException("Segment download canceled")
-                            }
-                            val read = input.read(buf)
-                            if (read == -1) break
-                            out.write(buf, 0, read)
                         }
+                        out.flush()
                     }
-                    val bytes = out.toByteArray()
-                    if (bytes.isNotEmpty()) {
-                        return bytes
+                    if (bytesWritten > 0L) {
+                        return bytesWritten
                     }
+                    targetFile.delete()
                     throw java.io.IOException("Empty segment body")
                 }
             } catch (pe: DownloadPausedException) {
+                targetFile.delete()
                 throw pe
             } catch (ce: java.util.concurrent.CancellationException) {
+                targetFile.delete()
                 throw ce
             } catch (e: Exception) {
+                targetFile.delete()
                 if (isPaused()) {
                     throw DownloadPausedException("Segment download paused")
                 }
@@ -1929,13 +2024,14 @@ class AniCliService(
         throw lastError ?: java.io.IOException("Segment download failed after $maxRetries retries")
     }
 
-    private fun decryptAes128Segment(
-        encrypted: ByteArray,
+    internal fun decryptFileAes128(
+        encryptedFile: java.io.File,
+        outputFile: java.io.File,
         keyBytes: ByteArray,
         ivHex: String?,
         segmentSequence: Int
-    ): ByteArray {
-        return try {
+    ) {
+        try {
             val ivBytes = if (!ivHex.isNullOrBlank() && ivHex.length == 32) {
                 ByteArray(16) { idx ->
                     ivHex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
@@ -1946,9 +2042,22 @@ class AniCliService(
             val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
             val secretKey = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
             cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secretKey, javax.crypto.spec.IvParameterSpec(ivBytes))
-            cipher.doFinal(encrypted)
+            val buf = ByteArray(STREAM_CHUNK_BYTES)
+            javax.crypto.CipherInputStream(java.io.FileInputStream(encryptedFile), cipher).use { cis ->
+                BufferedOutputStream(java.io.FileOutputStream(outputFile), STREAM_CHUNK_BYTES).use { out ->
+                    while (true) {
+                        val read = cis.read(buf)
+                        if (read == -1) break
+                        out.write(buf, 0, read)
+                    }
+                    out.flush()
+                }
+            }
         } catch (_: Exception) {
-            encrypted
+            outputFile.delete()
+            if (!encryptedFile.renameTo(outputFile)) {
+                encryptedFile.copyTo(outputFile, overwrite = true)
+            }
         }
     }
 
@@ -2322,7 +2431,10 @@ class AniCliService(
                         streamClient.newCall(reqBuilder.build()).execute().use { resp ->
                             val hdrs = LinkedHashMap<String, String>()
                             resp.headers.forEach { pair -> hdrs[pair.first] = pair.second }
-                            Triple(resp.code, hdrs, resp.body?.string().orEmpty())
+                            val bodyText = resp.body?.byteStream()?.use { stream ->
+                                readBoundedUtf8(stream, MAX_SUBTITLE_BYTES)
+                            }.orEmpty()
+                            Triple(resp.code, hdrs, bodyText)
                         }
                     }
 

@@ -40,11 +40,39 @@ class TranslationEngine(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val retryDelayProvider: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) }
 ) {
 
     companion object {
         private const val TAG = "Translation"
+        const val MAX_TRANSIENT_RETRIES = 3
+        const val BASE_RETRY_DELAY_MS = 1_500L
+        const val MAX_RETRY_DELAY_MS = 30_000L
+
+        internal fun isRetryableTranslationError(error: TranslationResult.Error): Boolean {
+            if (error.isAuthError || error.isQuotaError) return false
+            return when (val code = error.httpStatusCode) {
+                400, 401, 403, 404, 422, 429 -> false
+                408 -> error.isRetryable
+                in 500..599 -> error.isRetryable
+                null -> error.isRetryable
+                else -> false
+            }
+        }
+
+        internal fun computeRetryDelayMs(
+            attemptIndex: Int,
+            retryAfterSeconds: Long? = null,
+            jitterMillis: Long = kotlin.random.Random.nextLong(0L, 400L)
+        ): Long {
+            if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+                return (retryAfterSeconds * 1_000L).coerceIn(250L, MAX_RETRY_DELAY_MS)
+            }
+            val exp = (BASE_RETRY_DELAY_MS * (1L shl attemptIndex.coerceIn(0, 4)))
+                .coerceAtMost(MAX_RETRY_DELAY_MS)
+            return (exp + jitterMillis.coerceAtLeast(0L)).coerceAtMost(MAX_RETRY_DELAY_MS)
+        }
     }
 
     private val inFlightLock = Any()
@@ -300,56 +328,116 @@ class TranslationEngine(
 
                 val translationStartTime = System.currentTimeMillis()
 
-                // 5. Translate chunks: stop on first error, ZERO automatic retry, ZERO fallback
+                // 5. Translate chunks with bounded retry for transient/incomplete failures, ZERO provider fallback
                 for (chunk in chunks) {
                     currentCoroutineContext().ensureActive()
 
-                    translatedCount = cues.count { !translationsMap[it.id].isNullOrBlank() }
-                    val elapsedMillis = System.currentTimeMillis() - translationStartTime
-                    val currentChunkStart = (translatedCount + 1).coerceAtMost(totalCues)
-                    val currentChunkEnd = minOf(translatedCount + chunk.entries.size, totalCues)
-                    Log.i(TAG, "[Translation] Processing chunk ${chunk.chunkIndex}/$chunkCount ($currentChunkStart to $currentChunkEnd of $totalCues, elapsed: ${elapsedMillis / 1000}s)")
-                    onProgress(
-                        translatedCount,
-                        totalCues,
-                        activeProviderName,
-                        "Translating entries $currentChunkStart to $currentChunkEnd of $totalCues..."
-                    )
+                    var pendingEntries = chunk.entries
+                    var retryAttempt = 0
 
-                    val request = TranslationRequest(
-                        entries = chunk.entries,
-                        sourceLanguage = sourceTrack.language.ifBlank { "auto" },
-                        targetLanguage = targetLanguageCode,
-                        targetLanguageName = targetLanguageDisplayName,
-                        contextEntries = chunk.contextEntries,
-                        chunkIndex = chunk.chunkIndex,
-                        totalChunks = chunkCount,
-                        elapsedMillis = elapsedMillis
-                    )
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
 
-                    Log.i(TAG, "[Translation] Provider invocation started (chunk ${chunk.chunkIndex}/$chunkCount) via ${jobSnapshot.config.apiType.label}")
-                    val result = providerManager.translate(
-                        request = request,
-                        providerId = jobSnapshot.config.id,
-                        snapshotOverride = jobSnapshot
-                    ) { prov, status ->
-                        onProgress(translatedCount, totalCues, prov, status)
-                    }
+                        translatedCount = cues.count { !translationsMap[it.id].isNullOrBlank() }
+                        val elapsedMillis = System.currentTimeMillis() - translationStartTime
+                        val currentChunkStart = (translatedCount + 1).coerceAtMost(totalCues)
+                        val currentChunkEnd = minOf(translatedCount + pendingEntries.size, totalCues)
+                        Log.i(TAG, "[Translation] Processing chunk ${chunk.chunkIndex}/$chunkCount ($currentChunkStart to $currentChunkEnd of $totalCues, attempt ${retryAttempt + 1}, elapsed: ${elapsedMillis / 1000}s)")
+                        if (retryAttempt == 0) {
+                            onProgress(
+                                translatedCount,
+                                totalCues,
+                                activeProviderName,
+                                "Translating entries $currentChunkStart to $currentChunkEnd of $totalCues..."
+                            )
+                        }
 
-                    // Ensure a cancelled coroutine exits immediately without touching maps or partial storage
-                    currentCoroutineContext().ensureActive()
+                        val request = TranslationRequest(
+                            entries = pendingEntries,
+                            sourceLanguage = sourceTrack.language.ifBlank { "auto" },
+                            targetLanguage = targetLanguageCode,
+                            targetLanguageName = targetLanguageDisplayName,
+                            contextEntries = chunk.contextEntries,
+                            chunkIndex = chunk.chunkIndex,
+                            totalChunks = chunkCount,
+                            elapsedMillis = elapsedMillis
+                        )
 
-                    when (result) {
-                        is TranslationResult.Success -> {
-                            Log.i(TAG, "[Translation] Provider response received for chunk ${chunk.chunkIndex}")
-                            val expectedChunkIds = chunk.entries.map { it.id }.toSet()
-                            for (entry in result.translations) {
-                                if (entry.id in expectedChunkIds && entry.translation.isNotBlank()) {
-                                    translationsMap[entry.id] = entry.translation
+                        Log.i(TAG, "[Translation] Provider invocation started (chunk ${chunk.chunkIndex}/$chunkCount, cues=${pendingEntries.size}, attempt=${retryAttempt + 1}) via ${jobSnapshot.config.apiType.label}")
+                        val result = providerManager.translate(
+                            request = request,
+                            providerId = jobSnapshot.config.id,
+                            snapshotOverride = jobSnapshot
+                        ) { prov, status ->
+                            onProgress(translatedCount, totalCues, prov, status)
+                        }
+
+                        // Ensure a cancelled coroutine exits immediately without touching maps or partial storage
+                        currentCoroutineContext().ensureActive()
+
+                        when (result) {
+                            is TranslationResult.Success -> {
+                                Log.i(TAG, "[Translation] Provider response received for chunk ${chunk.chunkIndex}")
+                                val expectedPendingIds = pendingEntries.map { it.id }.toSet()
+                                var gainedAny = false
+                                for (entry in result.translations) {
+                                    if (entry.id in expectedPendingIds && entry.translation.isNotBlank()) {
+                                        translationsMap[entry.id] = entry.translation
+                                        gainedAny = true
+                                    }
                                 }
+                                if (gainedAny) {
+                                    partialStore.savePartialTranslations(
+                                        animeId = animeId,
+                                        episodeNumber = episodeNumber,
+                                        subtitleHash = subtitleHash,
+                                        sourceLang = sourceTrack.language,
+                                        targetLanguage = targetLanguageCode,
+                                        translations = translationsMap,
+                                        totalCues = totalCues
+                                    )
+                                }
+
+                                val missingEntries = pendingEntries.filter { translationsMap[it.id].isNullOrBlank() }
+                                if (missingEntries.isNotEmpty()) {
+                                    val completedNow = cues.count { !translationsMap[it.id].isNullOrBlank() }
+                                    if (retryAttempt < MAX_TRANSIENT_RETRIES) {
+                                        val delayMs = computeRetryDelayMs(retryAttempt)
+                                        retryAttempt++
+                                        pendingEntries = missingEntries
+                                        Log.w(TAG, "[Translation] Chunk ${chunk.chunkIndex} incomplete (${missingEntries.size} missing cues); retrying missing cues only ($retryAttempt/$MAX_TRANSIENT_RETRIES) after ${delayMs}ms")
+                                        onProgress(
+                                            completedNow,
+                                            totalCues,
+                                            result.providerName.ifBlank { activeProviderName },
+                                            "Incomplete chunk — retrying ${missingEntries.size} missing cues ($retryAttempt/$MAX_TRANSIENT_RETRIES)..."
+                                        )
+                                        retryDelayProvider(delayMs)
+                                        continue
+                                    }
+
+                                    val missingIds = missingEntries.map { it.id }
+                                    val info = TranslationErrorInfo(
+                                        userSummary = "$activeProviderName returned an incomplete chunk.",
+                                        provider = result.providerName.ifBlank { activeProviderName },
+                                        model = activeModel,
+                                        chunkInfo = "${chunk.chunkIndex} / $chunkCount",
+                                        httpStatus = "200",
+                                        stage = "Chunk processing",
+                                        errorMessage = "Missing or blank translations for cue IDs: ${missingIds.take(10)}",
+                                        completedCues = "$completedNow / $totalCues",
+                                        remainingCues = "${totalCues - completedNow}"
+                                    )
+                                    return@withContext Result.failure(TranslationPipelineException(info))
+                                }
+
+                                translatedCount = cues.count { !translationsMap[it.id].isNullOrBlank() }
+                                Log.i(TAG, "[Translation] Chunk ${chunk.chunkIndex}/$chunkCount completed and saved ($translatedCount/$totalCues cues)")
+                                break
                             }
-                            val missingInChunk = expectedChunkIds.filter { translationsMap[it].isNullOrBlank() }
-                            if (missingInChunk.isNotEmpty()) {
+                            is TranslationResult.Error -> {
+                                Log.e(TAG, "[Translation] ERROR on chunk ${chunk.chunkIndex} (attempt ${retryAttempt + 1}): ${result.message}")
+                                // Persist progress completed so far before retrying or stopping
                                 if (translationsMap.isNotEmpty()) {
                                     partialStore.savePartialTranslations(
                                         animeId = animeId,
@@ -361,76 +449,51 @@ class TranslationEngine(
                                         totalCues = totalCues
                                     )
                                 }
+
                                 val completedNow = cues.count { !translationsMap[it.id].isNullOrBlank() }
+                                val effectiveProvider = result.providerName.ifBlank { activeProviderName }
+                                val effectiveModel = result.modelName.ifBlank { activeModel }
+
+                                if (isRetryableTranslationError(result) && retryAttempt < MAX_TRANSIENT_RETRIES) {
+                                    val delayMs = computeRetryDelayMs(retryAttempt, result.retryAfterSeconds)
+                                    retryAttempt++
+                                    val statusLabel = result.httpStatusCode?.let { "HTTP $it" } ?: "temporary error"
+                                    val waitSec = ((delayMs + 999L) / 1000L).coerceAtLeast(1L)
+                                    Log.w(TAG, "[Translation] Retrying chunk ${chunk.chunkIndex} ($statusLabel, cues=${pendingEntries.size}) in ${waitSec}s ($retryAttempt/$MAX_TRANSIENT_RETRIES)")
+                                    onProgress(
+                                        completedNow,
+                                        totalCues,
+                                        effectiveProvider,
+                                        "Temporary error ($statusLabel). Retrying ${pendingEntries.size} cues in ${waitSec}s ($retryAttempt/$MAX_TRANSIENT_RETRIES)..."
+                                    )
+                                    retryDelayProvider(delayMs)
+                                    continue
+                                }
+
+                                val isRateLimit = result.httpStatusCode == 429 || result.isQuotaError
+                                val userSummary = if (isRateLimit) {
+                                    "$effectiveProvider returned HTTP 429."
+                                } else {
+                                    "$effectiveProvider could not translate the subtitle."
+                                }
+
                                 val info = TranslationErrorInfo(
-                                    userSummary = "$activeProviderName returned an incomplete chunk.",
-                                    provider = result.providerName.ifBlank { activeProviderName },
-                                    model = activeModel,
+                                    userSummary = userSummary,
+                                    provider = effectiveProvider,
+                                    model = effectiveModel,
                                     chunkInfo = "${chunk.chunkIndex} / $chunkCount",
-                                    httpStatus = "200",
-                                    stage = "Chunk processing",
-                                    errorMessage = "Missing or blank translations for cue IDs: ${missingInChunk.take(10)}",
+                                    httpStatus = result.httpStatusCode?.toString() ?: "N/A",
+                                    stage = result.stage,
+                                    errorMessage = result.message,
+                                    exceptionClass = "TranslationResult.Error",
+                                    exceptionMessage = result.message,
                                     completedCues = "$completedNow / $totalCues",
-                                    remainingCues = "${totalCues - completedNow}"
+                                    remainingCues = "${totalCues - completedNow}",
+                                    retryAfterSeconds = result.retryAfterSeconds
                                 )
+                                // Stop immediately for non-retryable or exhausted errors. ZERO provider fallback.
                                 return@withContext Result.failure(TranslationPipelineException(info))
                             }
-
-                            translatedCount = cues.count { !translationsMap[it.id].isNullOrBlank() }
-
-                            // Persist progress immediately after each completed chunk
-                            partialStore.savePartialTranslations(
-                                animeId = animeId,
-                                episodeNumber = episodeNumber,
-                                subtitleHash = subtitleHash,
-                                sourceLang = sourceTrack.language,
-                                targetLanguage = targetLanguageCode,
-                                translations = translationsMap,
-                                totalCues = totalCues
-                            )
-                            Log.i(TAG, "[Translation] Chunk ${chunk.chunkIndex}/$chunkCount completed and saved ($translatedCount/$totalCues cues)")
-                        }
-                        is TranslationResult.Error -> {
-                            Log.e(TAG, "[Translation] ERROR on chunk ${chunk.chunkIndex}: ${result.message}")
-                            // Persist progress completed so far before stopping
-                            if (translationsMap.isNotEmpty()) {
-                                partialStore.savePartialTranslations(
-                                    animeId = animeId,
-                                    episodeNumber = episodeNumber,
-                                    subtitleHash = subtitleHash,
-                                    sourceLang = sourceTrack.language,
-                                    targetLanguage = targetLanguageCode,
-                                    translations = translationsMap,
-                                    totalCues = totalCues
-                                )
-                            }
-
-                            val completedNow = cues.count { !translationsMap[it.id].isNullOrBlank() }
-                            val effectiveProvider = result.providerName.ifBlank { activeProviderName }
-                            val effectiveModel = result.modelName.ifBlank { activeModel }
-                            val isRateLimit = result.httpStatusCode == 429 || result.isQuotaError
-                            val userSummary = if (isRateLimit) {
-                                "$effectiveProvider returned HTTP 429."
-                            } else {
-                                "$effectiveProvider could not translate the subtitle."
-                            }
-
-                            val info = TranslationErrorInfo(
-                                userSummary = userSummary,
-                                provider = effectiveProvider,
-                                model = effectiveModel,
-                                chunkInfo = "${chunk.chunkIndex} / $chunkCount",
-                                httpStatus = result.httpStatusCode?.toString() ?: "N/A",
-                                stage = result.stage,
-                                errorMessage = result.message,
-                                exceptionClass = "TranslationResult.Error",
-                                exceptionMessage = result.message,
-                                completedCues = "$completedNow / $totalCues",
-                                remainingCues = "${totalCues - completedNow}",
-                                retryAfterSeconds = result.retryAfterSeconds
-                            )
-                            // STOP IMMEDIATELY. NO automatic retry. NO provider fallback.
-                            return@withContext Result.failure(TranslationPipelineException(info))
                         }
                     }
                 }

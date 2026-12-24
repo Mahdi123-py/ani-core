@@ -41,6 +41,7 @@ class AetherNativeBridge(private val context: Context) {
         private const val TAG = "AetherNativeBridge"
         const val PROVIDER_HOST = "127.0.0.1"
         const val PROVIDER_PORT = 1819
+        const val PROVIDER_HTTP_PORT = 1820
         const val API_PORT = 1821
         const val DEFAULT_READINESS_PROBE_URL = "https://1.1.1.1/cdn-cgi/trace"
         const val AETHER_VERSION = "2.5.0"
@@ -175,6 +176,11 @@ class AetherNativeBridge(private val context: Context) {
     @Volatile
     private var lastApiUsesHttpProxy: Boolean = false
 
+    @Volatile
+    private var activeProviderHttpPort: Int = PROVIDER_HTTP_PORT
+
+    private val providerHttpProxyReady = AtomicBoolean(false)
+
     private var binaryFile: File? = null
     private var psiphonFile: File? = null
 
@@ -196,6 +202,10 @@ class AetherNativeBridge(private val context: Context) {
     fun getActiveProviderPort(): Int = PROVIDER_PORT
 
     fun isApiTunnelHttpProxyMode(): Boolean = lastApiUsesHttpProxy
+
+    fun getActiveProviderHttpPort(): Int = activeProviderHttpPort
+
+    fun isProviderHttpProxyReady(): Boolean = providerHttpProxyReady.get()
 
     private fun getSupportedAbis(): List<String> {
         val reported = Build.SUPPORTED_ABIS?.filter { !it.isNullOrBlank() }.orEmpty()
@@ -326,6 +336,8 @@ class AetherNativeBridge(private val context: Context) {
         val discoveredAether = getAetherBinary()
         val discoveredPsiphon = getPsiphonBinary()
         lastApiUsesHttpProxy = enableApiTunnel && (discoveredPsiphon == null || !discoveredPsiphon.exists())
+        activeProviderHttpPort = if (lastApiUsesHttpProxy) API_PORT else PROVIDER_HTTP_PORT
+        providerHttpProxyReady.set(false)
 
         if (simulateFailure) {
             isRunning.set(false)
@@ -355,7 +367,8 @@ class AetherNativeBridge(private val context: Context) {
             psiphonDir = psiphonDir,
             config = aetherAdvancedConfig,
             basicScanMode = scanMode,
-            nativeLibDir = nativeLibDir
+            nativeLibDir = nativeLibDir,
+            providerHttpPort = activeProviderHttpPort
         )
 
         val redactedArgs = redactCommandArgs(mapped.commandArgs)
@@ -572,11 +585,44 @@ class AetherNativeBridge(private val context: Context) {
                                 )
                                 if (sessionEpoch.get() != myEpoch || isStopping.get()) return@launch
                                 if (probe.isReady) {
+                                    // Verify Aether's native HTTP CONNECT listener if bound so OkHttp clients can bypass SOCKS5 overhead
+                                    val httpPort = activeProviderHttpPort
+                                    if (httpPort > 0) {
+                                        val httpProbe = verifyFullProxyReadinessWithRetries(
+                                            host = PROVIDER_HOST,
+                                            port = httpPort,
+                                            probeUrl = readinessProbeUrl,
+                                            isHttpProxy = true,
+                                            maxAttempts = 6,
+                                            delayMs = 200L,
+                                            shouldContinue = { sessionEpoch.get() == myEpoch && !isStopping.get() }
+                                        )
+                                        if (sessionEpoch.get() != myEpoch || isStopping.get()) return@launch
+                                        if (httpProbe.isReady) {
+                                            providerHttpProxyReady.set(true)
+                                            onCoreLog(
+                                                createCoreLogEntry(
+                                                    "[+] Native HTTP CONNECT proxy ready at $PROVIDER_HOST:$httpPort (tcp=${httpProbe.tcpConnectMs}ms, http=${httpProbe.httpMs}ms, code=${httpProbe.httpCode ?: "ok"})",
+                                                    isError = false,
+                                                    level = "INFO"
+                                                )
+                                            )
+                                        } else {
+                                            providerHttpProxyReady.set(false)
+                                            onCoreLog(
+                                                createCoreLogEntry(
+                                                    "[!] Native HTTP CONNECT proxy not ready at $PROVIDER_HOST:$httpPort (${httpProbe.failureKind}); using SOCKS5 at $PROVIDER_HOST:$PROVIDER_PORT",
+                                                    isError = false,
+                                                    level = "WARN"
+                                                )
+                                            )
+                                        }
+                                    }
                                     providerConnected.set(true)
                                     watchdogJob?.cancel()
                                     onCoreLog(
                                         createCoreLogEntry(
-                                            "[+] Provider proxy ready at $PROVIDER_HOST:$PROVIDER_PORT (stage=${probe.stage}, tcp=${probe.tcpConnectMs}ms, hs=${probe.handshakeMs}ms, http=${probe.httpMs}ms, code=${probe.httpCode ?: "ok"})",
+                                            "[+] Provider proxy ready at $PROVIDER_HOST:$PROVIDER_PORT (mode=${if (providerHttpProxyReady.get()) "HTTP@$httpPort+SOCKS5" else "SOCKS5"}, stage=${probe.stage}, tcp=${probe.tcpConnectMs}ms, hs=${probe.handshakeMs}ms, http=${probe.httpMs}ms, code=${probe.httpCode ?: "ok"})",
                                             isError = false,
                                             level = "INFO"
                                         )
@@ -973,6 +1019,7 @@ class AetherNativeBridge(private val context: Context) {
         sessionEpoch.incrementAndGet()
         isStopping.set(true)
         isRunning.set(false)
+        providerHttpProxyReady.set(false)
         watchdogJob?.cancel()
         watchdogJob = null
         providerVerifyJob?.cancel()

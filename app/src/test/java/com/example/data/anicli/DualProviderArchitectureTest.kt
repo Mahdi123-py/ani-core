@@ -438,8 +438,8 @@ class DualProviderArchitectureTest {
 
         val stream = miruro.resolveStream("miruro:one-piece:ep:2.5", mode = "sub")
         assertNotNull(stream)
-        assertEquals("https://cdn.example/1080/index.m3u8", stream!!.url)
-        assertEquals("1080p", stream.quality)
+        assertEquals("https://cdn.example/master.m3u8", stream!!.url)
+        assertEquals("Auto", stream.quality)
         assertEquals("https://embed.example/watch", stream.headers["Referer"])
         assertEquals("https://embed.example", stream.headers["Origin"])
         assertEquals("https://subs.example/en.vtt", stream.subtitles.first().url)

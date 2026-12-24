@@ -703,9 +703,15 @@ class MiruroProvider(
 
                             val variants = hlsHelper.parseMasterPlaylistVariants(streamUrl, playlistText)
                             val audioTracks = hlsHelper.parseMasterPlaylistAudioTracks(streamUrl, playlistText)
+                            val hasMasterSubtitles = playlistText.contains("#EXT-X-MEDIA:TYPE=SUBTITLES", ignoreCase = true)
+                            val hasMasterRenditions = audioTracks.isNotEmpty() || hasMasterSubtitles
                             val bestVariant = variants.firstOrNull()
-                            val chosenUrl = bestVariant?.streamUrl ?: streamUrl
-                            val chosenQuality = bestVariant?.label?.takeIf { it.isNotBlank() } ?: "Auto"
+                            val chosenUrl = if (hasMasterRenditions) streamUrl else (bestVariant?.streamUrl ?: streamUrl)
+                            val chosenQuality = if (hasMasterRenditions) {
+                                "Auto"
+                            } else {
+                                bestVariant?.label?.takeIf { it.isNotBlank() } ?: "Auto"
+                            }
                             val height = bestVariant?.height ?: parseQualityHeight(chosenQuality)
 
                             val audioVariants = hlsHelper.buildAudioVariants(

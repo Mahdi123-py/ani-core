@@ -69,6 +69,7 @@ import com.example.ui.components.Media3PlayerView
 import com.example.ui.components.NavTab
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.MyListsScreen
 import com.example.ui.screens.ReleaseCalendarScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SettingsScreen
@@ -878,9 +879,12 @@ fun AnimekoApp(
                     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                         val useRail = maxWidth >= 600.dp && currentTab != NavTab.SETTINGS
                         val showBottomBar = !useRail && currentTab != NavTab.SETTINGS
-                        val showTopBar = currentTab == NavTab.HOME || currentTab == NavTab.CALENDAR
+                        val showTopBar = currentTab == NavTab.HOME ||
+                            currentTab == NavTab.CALENDAR ||
+                            currentTab == NavTab.MY_LISTS
                         val topBarTitle = when (currentTab) {
                             NavTab.CALENDAR -> "Schedule"
+                            NavTab.MY_LISTS -> "My Lists"
                             else -> "Ani-Core"
                         }
 
@@ -976,6 +980,13 @@ fun AnimekoApp(
                                             )
                                             NavTab.CALENDAR -> ReleaseCalendarScreen(
                                                 animeRepository = repository,
+                                                onAnimeClick = { animeItem ->
+                                                    targetEpisodeNumber = null
+                                                    targetResumePosition = 0L
+                                                    selectedAnime = animeItem
+                                                }
+                                            )
+                                            NavTab.MY_LISTS -> MyListsScreen(
                                                 onAnimeClick = { animeItem ->
                                                     targetEpisodeNumber = null
                                                     targetResumePosition = 0L

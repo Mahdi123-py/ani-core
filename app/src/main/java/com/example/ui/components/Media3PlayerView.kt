@@ -269,6 +269,9 @@ fun Media3PlayerView(
     var discoveredTextGroups by remember(effectiveAnimeId, effectiveEpisodeNumber) {
         mutableStateOf<Map<String, Pair<TrackGroup, Int>>>(emptyMap())
     }
+    var pendingSubtitleSelection by remember(effectiveAnimeId, effectiveEpisodeNumber) {
+        mutableStateOf<Pair<String, String>?>(null)
+    }
 
     val effectiveAnimeTitle = animeTitle.ifBlank { title }
     val initialSession = remember(effectiveAnimeId, effectiveEpisodeNumber, offlineLocalFilePath, isExplicitOfflineLaunch) {
@@ -698,17 +701,31 @@ fun Media3PlayerView(
             val geckoManager = runCatching {
                 com.example.data.anicli.MiruroGeckoManager.getInstance(context)
             }.getOrNull()
-            val callFactory = okhttp3.Call.Factory { request ->
-                netManager
-                    .getOkHttpClient(com.example.network.TrafficPurpose.STREAM)
-                    .newCall(request)
-            }
-
-            val mergedHeaders = initialSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers
             val isMiruroMedia = com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(stream.url) ||
                 com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(onlineStream?.url) ||
                 stream.subtitles.any { com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(it.url) } ||
                 (onlineStream?.subtitles?.any { com.example.data.anicli.MiruroHostPolicy.isMiruroHttpsUrl(it.url) } == true)
+            val callFactory = okhttp3.Call.Factory { request ->
+                val outgoing = if (isMiruroMedia) {
+                    val hdrMap = LinkedHashMap<String, String>()
+                    request.headers.forEach { (k, v) -> hdrMap[k] = v }
+                    val sanitized = com.example.data.anicli.MiruroHeaderPolicy.sanitizeHeadersForDestination(
+                        targetUrl = request.url.toString(),
+                        headers = hdrMap
+                    )
+                    val rb = request.newBuilder()
+                    request.headers.names().forEach { name -> rb.removeHeader(name) }
+                    sanitized.forEach { (k, v) -> rb.header(k, v) }
+                    rb.build()
+                } else {
+                    request
+                }
+                netManager
+                    .getOkHttpClient(com.example.network.TrafficPurpose.STREAM)
+                    .newCall(outgoing)
+            }
+
+            val mergedHeaders = initialSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers
             val resolvedUa = com.example.data.anicli.MiruroHeaderPolicy.findHeaderIgnoreCase(mergedHeaders, "User-Agent")
                 ?: (if (isMiruroMedia) geckoManager?.getResolvedUserAgent() else null)
                 ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -755,27 +772,31 @@ fun Media3PlayerView(
             val selectedSub = initialSession.selectedSubtitle
             if (initialSession.selectedSubtitleLabel == "Off") {
                 paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-            } else if (selectedSub != null && selectedSub.language.isNotBlank()) {
-                paramsBuilder
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .setPreferredTextLanguage(selectedSub.language)
+                pendingSubtitleSelection = null
+            } else if (selectedSub != null) {
+                paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                if (selectedSub.language.isNotBlank()) {
+                    paramsBuilder.setPreferredTextLanguage(selectedSub.language)
+                }
+                pendingSubtitleSelection = selectedSub.label to selectedSub.language
             }
             trackSelectionParameters = paramsBuilder.build()
 
             if (ownsExoPlayer) {
-                // Configure subtitle configurations (using local file:// when valid, else online http(s)://)
                 val subtitleConfigs = activeSubtitleTracks.map { sub ->
                     MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                        .setMimeType(
-                            when {
-                                sub.url.contains(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                                sub.url.contains(".ass", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                                else -> MimeTypes.TEXT_VTT
-                            }
-                        )
+                        .setMimeType(resolveSubtitleMimeType(sub.url))
                         .setLanguage(sub.language)
                         .setLabel(sub.label)
-                        .setSelectionFlags(if (sub.isDefault) C.SELECTION_FLAG_DEFAULT else 0)
+                        .setSelectionFlags(
+                            if (selectedSub != null && sub.label == selectedSub.label) {
+                                C.SELECTION_FLAG_DEFAULT
+                            } else if (selectedSub == null && sub.isDefault) {
+                                C.SELECTION_FLAG_DEFAULT
+                            } else {
+                                0
+                            }
+                        )
                         .build()
                 }
 
@@ -825,6 +846,36 @@ fun Media3PlayerView(
         }
     }
 
+    fun findMatchingAudioOverride(player: ExoPlayer, variant: AudioVariantOption?): TrackSelectionOverride? {
+        if (variant == null) return null
+        val audioGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        if (audioGroups.isEmpty()) return null
+
+        if (variant.audioTrackName.isNotBlank()) {
+            for (group in audioGroups) {
+                for (i in 0 until group.length) {
+                    val fmt = group.getTrackFormat(i)
+                    if (fmt.label?.equals(variant.audioTrackName, ignoreCase = true) == true) {
+                        return TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                    }
+                }
+            }
+        }
+        if (variant.languageCode.isNotBlank()) {
+            val targetIso = normalizeIsoLanguage(variant.languageCode)
+            for (group in audioGroups) {
+                for (i in 0 until group.length) {
+                    val fmt = group.getTrackFormat(i)
+                    val fmtIso = normalizeIsoLanguage(fmt.language.orEmpty())
+                    if (fmtIso.isNotBlank() && fmtIso == targetIso) {
+                        return TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     fun applyAudioVariantToPlayer(player: ExoPlayer, variant: AudioVariantOption?) {
         if (variant == null) return
         val builder = player.trackSelectionParameters
@@ -835,46 +886,67 @@ fun Media3PlayerView(
             builder.setPreferredAudioLanguage(variant.languageCode)
         }
 
-        val audioGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
-        if (audioGroups.isNotEmpty()) {
-            var matchedOverride: TrackSelectionOverride? = null
-
-            // 1. Match by exact #EXT-X-MEDIA NAME (Format.label), which distinguishes regional variants like Spanish — Spain vs Spanish — Latin America
-            if (variant.audioTrackName.isNotBlank()) {
-                for (group in audioGroups) {
-                    for (i in 0 until group.length) {
-                        val fmt = group.getTrackFormat(i)
-                        if (fmt.label?.equals(variant.audioTrackName, ignoreCase = true) == true) {
-                            matchedOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
-                            break
-                        }
-                    }
-                    if (matchedOverride != null) break
-                }
-            }
-
-            // 2. Match by normalized ISO language code if exact label didn't match
-            if (matchedOverride == null && variant.languageCode.isNotBlank()) {
-                val targetIso = normalizeIsoLanguage(variant.languageCode)
-                for (group in audioGroups) {
-                    for (i in 0 until group.length) {
-                        val fmt = group.getTrackFormat(i)
-                        val fmtIso = normalizeIsoLanguage(fmt.language.orEmpty())
-                        if (fmtIso.isNotBlank() && fmtIso == targetIso) {
-                            matchedOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
-                            break
-                        }
-                    }
-                    if (matchedOverride != null) break
-                }
-            }
-
-            if (matchedOverride != null) {
-                builder.addOverride(matchedOverride)
-            }
+        val matchedOverride = findMatchingAudioOverride(player, variant)
+        if (matchedOverride != null) {
+            builder.addOverride(matchedOverride)
         }
 
         player.trackSelectionParameters = builder.build()
+    }
+
+    fun applySubtitleSelectionToPlayer(
+        player: ExoPlayer,
+        targetLabel: String,
+        targetLanguage: String
+    ): Boolean {
+        if (targetLabel.equals("Off", ignoreCase = true)) {
+            player.trackSelectionParameters = player.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            return true
+        }
+        val textGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        if (textGroups.isEmpty()) return false
+
+        var matchedOverride: TrackSelectionOverride? = null
+        for (group in textGroups) {
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                if (fmt.label?.equals(targetLabel, ignoreCase = true) == true) {
+                    matchedOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                    break
+                }
+            }
+            if (matchedOverride != null) break
+        }
+        if (matchedOverride == null && targetLanguage.isNotBlank()) {
+            val targetIso = normalizeIsoLanguage(targetLanguage)
+            for (group in textGroups) {
+                for (i in 0 until group.length) {
+                    val fmt = group.getTrackFormat(i)
+                    val fmtIso = normalizeIsoLanguage(fmt.language.orEmpty())
+                    if (fmtIso.isNotBlank() && fmtIso == targetIso) {
+                        matchedOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                        break
+                    }
+                }
+                if (matchedOverride != null) break
+            }
+        }
+        if (matchedOverride != null) {
+            val builder = player.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(matchedOverride)
+            if (targetLanguage.isNotBlank()) {
+                builder.setPreferredTextLanguage(targetLanguage)
+            }
+            player.trackSelectionParameters = builder.build()
+            return true
+        }
+        return false
     }
 
     fun switchAudioVariantLive(variant: AudioVariantOption) {
@@ -889,8 +961,27 @@ fun Media3PlayerView(
             .coerceAtLeast(if (currentPosition == 0L) initialPositionMs else 0L)
         val wasPlaying = isPlaying
         val preservedSubtitleLabel = currentSubtitleLabel
+        val preservedSubtitleLang = activeSubtitleTracks
+            .firstOrNull { it.label == preservedSubtitleLabel }?.language.orEmpty()
         val preservedQualityLabel = currentQualityLabel
         val previousVariant = currentAudioVariant
+
+        val inPlaceAudioMatch = if (exoPlayer.currentTracks.groups.count { it.type == C.TRACK_TYPE_AUDIO } > 0 &&
+            (activeAvailableAudioVariants.size > 1 && variant.audioTrackName.isNotBlank())
+        ) {
+            val totalAudioTracks = exoPlayer.currentTracks.groups
+                .filter { it.type == C.TRACK_TYPE_AUDIO }
+                .sumOf { it.length }
+            if (totalAudioTracks > 1) findMatchingAudioOverride(exoPlayer, variant) else null
+        } else {
+            null
+        }
+        if (inPlaceAudioMatch != null) {
+            currentAudioVariant = variant
+            applyAudioVariantToPlayer(exoPlayer, variant)
+            onAudioVariantSelected?.invoke(variant, resumePos)
+            return
+        }
 
         dubSwitchJob?.cancel()
         val requestGen = ++dubSwitchGeneration
@@ -975,17 +1066,19 @@ fun Media3PlayerView(
             if (targetVideoUrl.isNotBlank()) {
                 val subConfigs = updated.availableSubtitles.map { sub ->
                     MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                        .setMimeType(
-                            when {
-                                sub.resolvedUrl.contains(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                                sub.resolvedUrl.contains(".ass", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                                else -> MimeTypes.TEXT_VTT
-                            }
-                        )
+                        .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
                         .setLanguage(sub.language)
                         .setLabel(sub.label)
                         .setSelectionFlags(if (sub.label == updated.selectedSubtitleLabel) C.SELECTION_FLAG_DEFAULT else 0)
                         .build()
+                }
+                pendingSubtitleSelection = if (updated.selectedSubtitleLabel.equals("Off", ignoreCase = true)) {
+                    null
+                } else {
+                    updated.selectedSubtitleLabel to (
+                        updated.availableSubtitles.firstOrNull { it.label == updated.selectedSubtitleLabel }?.language
+                            ?: preservedSubtitleLang
+                    )
                 }
                 val newMediaItem = MediaItem.Builder()
                     .setUri(Uri.parse(targetVideoUrl))
@@ -1104,13 +1197,7 @@ fun Media3PlayerView(
                         val newConfigs = validTracks.mapNotNull { sub ->
                             try {
                                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                                    .setMimeType(
-                                        when {
-                                            sub.url.contains(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                                            sub.url.contains(".ass", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                                            else -> MimeTypes.TEXT_VTT
-                                        }
-                                    )
+                                    .setMimeType(resolveSubtitleMimeType(sub.url))
                                     .setLanguage(sub.language)
                                     .setLabel(sub.label)
                                     .setSelectionFlags(if (sub.label == newTrack.label) C.SELECTION_FLAG_DEFAULT else 0)
@@ -1121,6 +1208,7 @@ fun Media3PlayerView(
                             }
                         }
 
+                        pendingSubtitleSelection = newTrack.label to newTrack.language
                         val newMediaItem = MediaItem.Builder()
                             .setUri(Uri.parse(activeVideoUri))
                             .setSubtitleConfigurations(newConfigs)
@@ -1356,7 +1444,14 @@ fun Media3PlayerView(
                     }
                 }
                 discoveredTextGroups = newTextGroups
-                if (foundSelectedSub && !currentSubtitleLabel.equals("Off", ignoreCase = true)) {
+                val pendingSub = pendingSubtitleSelection
+                if (pendingSub != null && newTextGroups.isNotEmpty()) {
+                    val (targetLabel, targetLang) = pendingSub
+                    if (applySubtitleSelectionToPlayer(exoPlayer, targetLabel, targetLang)) {
+                        pendingSubtitleSelection = null
+                        currentSubtitleLabel = targetLabel
+                    }
+                } else if (foundSelectedSub && !currentSubtitleLabel.equals("Off", ignoreCase = true)) {
                     currentSubtitleLabel = activeSubName
                 }
 
@@ -1751,17 +1846,18 @@ fun Media3PlayerView(
                                                 val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
                                                 val subConfigs = updated.availableSubtitles.map { sub ->
                                                     MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                                                        .setMimeType(
-                                                            when {
-                                                                sub.resolvedUrl.contains(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                                                                sub.resolvedUrl.contains(".ass", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                                                                else -> MimeTypes.TEXT_VTT
-                                                            }
-                                                        )
+                                                        .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
                                                         .setLanguage(sub.language)
                                                         .setLabel(sub.label)
                                                         .setSelectionFlags(if (sub.label == currentSubtitleLabel) C.SELECTION_FLAG_DEFAULT else 0)
                                                         .build()
+                                                }
+                                                pendingSubtitleSelection = if (currentSubtitleLabel.equals("Off", ignoreCase = true)) {
+                                                    null
+                                                } else {
+                                                    currentSubtitleLabel to (
+                                                        updated.availableSubtitles.firstOrNull { it.label == currentSubtitleLabel }?.language.orEmpty()
+                                                    )
                                                 }
                                                 val localMediaItem = MediaItem.Builder()
                                                     .setUri(Uri.parse(updated.activeVideoUrl))
@@ -2343,6 +2439,7 @@ fun Media3PlayerView(
                                         val matchedGroup = track.trackGroup ?: discoveredTextGroups[track.label]?.first
                                         val matchedIdx = discoveredTextGroups[track.label]?.second ?: track.trackIndex
                                         if (matchedGroup != null) {
+                                            pendingSubtitleSelection = null
                                             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                                                 .buildUpon()
                                                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -2351,15 +2448,10 @@ fun Media3PlayerView(
                                                 .build()
                                         } else {
                                             val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                            pendingSubtitleSelection = track.label to track.language
                                             val subConfigs = updated.availableSubtitles.map { sub ->
                                                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                                                    .setMimeType(
-                                                        when {
-                                                            sub.resolvedUrl.contains(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                                                            sub.resolvedUrl.contains(".ass", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                                                            else -> MimeTypes.TEXT_VTT
-                                                        }
-                                                    )
+                                                    .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
                                                     .setLanguage(sub.language)
                                                     .setLabel(sub.label)
                                                     .setSelectionFlags(if (sub.label == track.label) C.SELECTION_FLAG_DEFAULT else 0)
@@ -2493,17 +2585,18 @@ fun Media3PlayerView(
                                             val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
                                             val subConfigs = updated.availableSubtitles.map { sub ->
                                                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                                                    .setMimeType(
-                                                        when {
-                                                            sub.resolvedUrl.contains(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                                                            sub.resolvedUrl.contains(".ass", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                                                            else -> MimeTypes.TEXT_VTT
-                                                        }
-                                                    )
+                                                    .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
                                                     .setLanguage(sub.language)
                                                     .setLabel(sub.label)
                                                     .setSelectionFlags(if (sub.label == currentSubtitleLabel) C.SELECTION_FLAG_DEFAULT else 0)
                                                     .build()
+                                            }
+                                            pendingSubtitleSelection = if (currentSubtitleLabel.equals("Off", ignoreCase = true)) {
+                                                null
+                                            } else {
+                                                currentSubtitleLabel to (
+                                                    updated.availableSubtitles.firstOrNull { it.label == currentSubtitleLabel }?.language.orEmpty()
+                                                )
                                             }
                                             val newMediaItem = MediaItem.Builder()
                                                 .setUri(Uri.parse(targetVideoUrl))
@@ -2778,3 +2871,32 @@ private fun AutoNextCountdownOverlay(
         }
     }
 }
+
+/**
+ * Resolves the appropriate Media3 subtitle MIME type from a file or HTTP URL path,
+ * safely ignoring query strings and fragments.
+ */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun resolveSubtitleMimeType(url: String): String {
+    val cleanPath = runCatching { Uri.parse(url).path }
+        .getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?: url.substringBefore('?').substringBefore('#')
+    val lower = cleanPath.lowercase()
+    return when {
+        lower.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
+        lower.endsWith(".ass") || lower.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+        lower.endsWith(".ttml") || lower.endsWith(".xml") || lower.endsWith(".dfxp") -> MimeTypes.APPLICATION_TTML
+        lower.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+        else -> {
+            val rawLower = url.lowercase()
+            when {
+                rawLower.contains(".srt") -> MimeTypes.APPLICATION_SUBRIP
+                rawLower.contains(".ass") || rawLower.contains(".ssa") -> MimeTypes.TEXT_SSA
+                rawLower.contains(".ttml") || rawLower.contains(".dfxp") -> MimeTypes.APPLICATION_TTML
+                else -> MimeTypes.TEXT_VTT
+            }
+        }
+    }
+}
+

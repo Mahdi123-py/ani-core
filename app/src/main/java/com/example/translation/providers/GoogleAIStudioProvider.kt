@@ -381,17 +381,22 @@ class GoogleAIStudioProvider(
                                 quotaMetric = safeQuotaInfo
                             )
                         }
-                        500, 502, 503, 504 -> TranslationResult.Error(
-                            message = "$providerLabelShown server temporarily unavailable ($code).",
-                            isRetryable = true,
-                            httpStatusCode = code,
-                            providerName = providerLabelShown,
-                            modelName = model,
-                            stage = "Provider server"
-                        )
+                        500, 502, 503, 504 -> {
+                            val retryHeader = response.header("Retry-After") ?: response.header("retry-after")
+                            val retrySec = retryHeader?.trim()?.removeSuffix("s")?.toDoubleOrNull()?.toLong()?.coerceAtLeast(1L)
+                            TranslationResult.Error(
+                                message = "$providerLabelShown server temporarily unavailable ($code).",
+                                isRetryable = true,
+                                httpStatusCode = code,
+                                providerName = providerLabelShown,
+                                modelName = model,
+                                stage = "Provider server",
+                                retryAfterSeconds = retrySec
+                            )
+                        }
                         else -> TranslationResult.Error(
                             message = "$providerLabelShown error HTTP $code: $msg",
-                            isRetryable = true,
+                            isRetryable = code !in setOf(400, 401, 403, 404, 422, 429),
                             httpStatusCode = code,
                             providerName = providerLabelShown,
                             modelName = model,

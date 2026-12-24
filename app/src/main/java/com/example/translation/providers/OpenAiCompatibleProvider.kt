@@ -447,14 +447,18 @@ class OpenAiCompatibleProvider(
                     retryAfterSeconds = retrySec
                 )
             }
-            in 500..599 -> TranslationResult.Error(
-                message = "$providerLabel server error ($code): $safeDetail",
-                isRetryable = true,
-                httpStatusCode = code,
-                providerName = providerLabel,
-                modelName = model,
-                stage = "Provider server"
-            )
+            in 500..599 -> {
+                val retrySec = retryAfterHeader?.trim()?.removeSuffix("s")?.toDoubleOrNull()?.toLong()?.coerceAtLeast(1L)
+                TranslationResult.Error(
+                    message = "$providerLabel server error ($code): $safeDetail",
+                    isRetryable = true,
+                    httpStatusCode = code,
+                    providerName = providerLabel,
+                    modelName = model,
+                    stage = "Provider server",
+                    retryAfterSeconds = retrySec
+                )
+            }
             else -> TranslationResult.Error(
                 message = "$providerLabel returned HTTP $code: $safeDetail",
                 isRetryable = true,

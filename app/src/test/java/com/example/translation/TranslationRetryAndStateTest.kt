@@ -230,7 +230,8 @@ class TranslationRetryAndStateTest {
             providerManager = manager,
             cache = TranslatedSubtitleCache(context),
             partialStore = PartialTranslationStore(context),
-            httpClient = client
+            httpClient = client,
+            retryDelayProvider = {}
         )
     }
 
@@ -259,9 +260,10 @@ class TranslationRetryAndStateTest {
         val providerId = setupCustomProvider()
         val vtt = createVttFile(10)
         var attempt = 0
+        val failAttempts = 1 + TranslationEngine.MAX_TRANSIENT_RETRIES
         val (client, calls) = buildClient { req, call ->
             attempt++
-            if (attempt == 1) {
+            if (attempt <= failAttempts) {
                 throw IOException("Simulated network timeout")
             }
             openAiSuccess(req, call.requestedIds)
@@ -294,7 +296,7 @@ class TranslationRetryAndStateTest {
             onProgress = { _, _, _, _ -> }
         )
         assertTrue("Expected retry to succeed without already-translated lock: $retry", retry.isSuccess)
-        assertEquals(2, calls.size)
+        assertEquals(failAttempts + 1, calls.size)
         val parsed = SubtitleParser.parse(File(Uri.parse(retry.getOrThrow().url).path!!).readText())
         assertEquals(10, parsed.size)
     }
@@ -367,11 +369,12 @@ class TranslationRetryAndStateTest {
         val vtt = createVttFile(40) // Chunk 1 = 1..30, Chunk 2 = 31..40
 
         var callCount = 0
+        val failAttempts = 1 + TranslationEngine.MAX_TRANSIENT_RETRIES
         val (client, calls) = buildClient { req, call ->
             callCount++
             if (callCount == 1) {
                 openAiSuccess(req, call.requestedIds, "انویدیا")
-            } else if (callCount == 2) {
+            } else if (callCount <= 1 + failAttempts) {
                 errorResponse(req, 500, "Upstream crash")
             } else {
                 geminiSuccess(req, call.requestedIds, "جمینای")
@@ -390,6 +393,7 @@ class TranslationRetryAndStateTest {
             onProgress = { _, _, _, _ -> }
         )
         assertTrue(failed.isFailure)
+        assertTrue("Must never fall back to Google automatically", calls.none { it.url.contains("generativelanguage.googleapis.com") })
 
         val resumedWithGoogle = engine.translateSubtitleTrack(
             animeId = "a3",
@@ -401,9 +405,9 @@ class TranslationRetryAndStateTest {
             onProgress = { _, _, _, _ -> }
         )
         assertTrue(resumedWithGoogle.isSuccess)
-        assertEquals(3, calls.size)
-        assertTrue(calls[2].url.contains("generativelanguage.googleapis.com"))
-        assertEquals((31..40).toList(), calls[2].requestedIds)
+        assertEquals(1 + failAttempts + 1, calls.size)
+        assertTrue(calls.last().url.contains("generativelanguage.googleapis.com"))
+        assertEquals((31..40).toList(), calls.last().requestedIds)
     }
 
     @Test

@@ -24,9 +24,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Search
@@ -61,6 +63,7 @@ import dev.chrisbanes.haze.hazeEffect
 enum class NavTab {
     HOME,
     CALENDAR,
+    MY_LISTS,
     SEARCH,
     SETTINGS
 }
@@ -89,6 +92,13 @@ private fun primaryDestinations(): List<NavDestination> = listOf(
         "nav_tab_calendar"
     ),
     NavDestination(
+        NavTab.MY_LISTS,
+        R.string.nav_my_lists,
+        Icons.Rounded.Bookmarks,
+        Icons.Outlined.Bookmarks,
+        "nav_tab_my_lists"
+    ),
+    NavDestination(
         NavTab.SEARCH,
         R.string.nav_search,
         Icons.Rounded.Search,
@@ -98,7 +108,7 @@ private fun primaryDestinations(): List<NavDestination> = listOf(
 )
 
 /**
- * Minimal edge-to-edge translucent Material 3 navigation bar with 3 primary content destinations.
+ * Minimal edge-to-edge translucent Material 3 navigation bar with 4 primary content destinations.
  * Downloads and Settings are elevated to contextual header navigation to avoid overcrowding.
  */
 @Composable
@@ -142,7 +152,7 @@ fun AnimekoNavigationBar(
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .height(68.dp)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -150,7 +160,7 @@ fun AnimekoNavigationBar(
                 val isSelected = currentTab == dest.tab
                 val label = stringResource(dest.labelRes)
                 val indicatorWidth by animateDpAsState(
-                    targetValue = if (isSelected) 60.dp else 0.dp,
+                    targetValue = if (isSelected) 54.dp else 0.dp,
                     animationSpec = AniCoreMotion.standardSpring(),
                     label = "nav_indicator_width"
                 )

@@ -23,7 +23,8 @@ object AetherConfigMapper {
         psiphonDir: File,
         config: AetherAdvancedConfig,
         basicScanMode: AetherScanMode,
-        nativeLibDir: File? = null
+        nativeLibDir: File? = null,
+        providerHttpPort: Int? = AetherNativeBridge.PROVIDER_HTTP_PORT
     ): MappedExecutionConfig {
         val args = mutableListOf<String>()
         val env = mutableMapOf<String, String>()
@@ -222,6 +223,12 @@ object AetherConfigMapper {
             }
         }
 
+        // Expose Aether v2.5.0 native HTTP CONNECT proxy when not already bound on apiPort fallback
+        val alreadyBoundHttpProxy = args.contains("--http-proxy")
+        if (!alreadyBoundHttpProxy && providerHttpPort != null && providerHttpPort > 0 && providerHttpPort != providerPort) {
+            args.addAll(listOf("--http-proxy", "127.0.0.1:$providerHttpPort"))
+        }
+
         env["AETHER_PSIPHON_DIR"] = psiphonDir.absolutePath
         env["AETHER_PSIPHON_READY_SECS"] = "180"
 
@@ -292,7 +299,8 @@ object AetherConfigMapper {
         basicScanMode: AetherScanMode,
         enableApiTunnel: Boolean,
         providerPort: Int = AetherNativeBridge.PROVIDER_PORT,
-        apiPort: Int = AetherNativeBridge.API_PORT
+        apiPort: Int = AetherNativeBridge.API_PORT,
+        providerHttpPort: Int? = AetherNativeBridge.PROVIDER_HTTP_PORT
     ): String {
         val mapped = mapToExecution(
             aetherBinaryPath = "libaether.so",
@@ -303,7 +311,8 @@ object AetherConfigMapper {
             psiphonBinary = if (enableApiTunnel) File("libpsiphon.so") else null,
             psiphonDir = File("aether-psiphon"),
             config = config,
-            basicScanMode = basicScanMode
+            basicScanMode = basicScanMode,
+            providerHttpPort = providerHttpPort
         )
         return mapped.commandArgs.drop(1).joinToString(" ")
     }

@@ -488,9 +488,9 @@ fun SubtitleTranslationProgressDialog(
                                 Spacer(Modifier.width(6.dp))
                                 Text(
                                     text = if (!errorInfo?.completedCues.isNullOrBlank()) {
-                                        "Progress preserved (${errorInfo?.completedCues} cues). Already translated subtitles will not be requested again."
+                                        "Progress preserved (${errorInfo?.completedCues} cues). Completed cues are saved and will not be requested again."
                                     } else {
-                                        "Progress preserved. Already translated subtitles will not be requested again."
+                                        "Progress preserved. Completed cues are saved and will not be requested again."
                                     },
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f)
