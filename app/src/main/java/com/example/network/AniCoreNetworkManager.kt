@@ -882,18 +882,11 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
         retireTunneledClients(reason = "rebuild for epoch=$sessionEpoch")
 
         val loopbackAddr = InetAddress.getByName(AetherNativeBridge.PROVIDER_HOST)
-        val useProviderHttp = aetherBridge.isProviderHttpProxyReady()
-        val providerHttpPort = aetherBridge.getActiveProviderHttpPort()
-        val providerProxy = if (useProviderHttp && providerHttpPort > 0) {
-            Proxy(Proxy.Type.HTTP, InetSocketAddress(loopbackAddr, providerHttpPort))
-        } else {
-            Proxy(Proxy.Type.SOCKS, InetSocketAddress(loopbackAddr, AetherNativeBridge.PROVIDER_PORT))
-        }
-        val providerProxyDesc = if (useProviderHttp && providerHttpPort > 0) {
-            "HTTP@${AetherNativeBridge.PROVIDER_HOST}:$providerHttpPort"
-        } else {
-            "SOCKS5@${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.PROVIDER_PORT}"
-        }
+        val providerProxy = Proxy(
+            Proxy.Type.SOCKS,
+            InetSocketAddress(loopbackAddr, AetherNativeBridge.PROVIDER_PORT)
+        )
+        val providerProxyDesc = "SOCKS5@${AetherNativeBridge.PROVIDER_HOST}:${AetherNativeBridge.PROVIDER_PORT}"
 
         val newProviderPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
         val newStreamPool = ConnectionPool(12, 5, TimeUnit.MINUTES)

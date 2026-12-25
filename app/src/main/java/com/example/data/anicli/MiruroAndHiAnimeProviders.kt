@@ -10,10 +10,15 @@ import com.example.data.models.PlaybackStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
@@ -556,11 +561,45 @@ class MiruroProvider(
         val sessionUa = runCatching { userAgentProvider() }.getOrNull()?.takeIf { it.isNotBlank() }
         lastStreamResolutionError = null
 
+        val startedNanos = System.nanoTime()
+        fun elapsedMs(): Long = ((System.nanoTime() - startedNanos) / 1_000_000L).coerceAtLeast(0L)
         try {
             val pageUrl = "${baseUrl.trimEnd('/')}/watch/$showId/x?ep=$epNo"
+            val streamProxyLabel = formatProxySummary(activeStreamClient.proxy)
+            val routeLabel = if (streamProxyLabel.startsWith("SOCKS")) "INTERNAL_SOCKS5" else if (streamProxyLabel == "DIRECT") "DIRECT_OR_EXTERNAL" else streamProxyLabel
+            safeLog(
+                Log.INFO,
+                "[MiruroResolver] stage=START seq=1 ep=$epNo mode=$mode method=GET " +
+                    "transport=${activeTransport.transportName} route=$routeLabel " +
+                    "hasScopedFetcher=${scopedFetcher != null} streamProxy=$streamProxyLabel " +
+                    "host=${MiruroDiagnosticsSanitizer.sanitizeHost(pageUrl)}"
+            )
             val html = fetchPage(pageUrl)
             val parsedTracks = parseMediaTracks(html, pageUrl)
-            if (parsedTracks.isEmpty()) return@withContext null
+            val hasTracksKey = html.contains("tracks:[") || html.contains("\"tracks\":[")
+            val hasStreamsKey = html.contains("streams:[") || html.contains("\"streams\":[")
+            val hasChallengeHint = MiruroChallengeDetector.isChallengeHtml(html)
+            safeLog(
+                Log.INFO,
+                "[MiruroResolver] stage=PAGE_FETCH seq=2 ep=$epNo host=${MiruroDiagnosticsSanitizer.sanitizeHost(pageUrl)} " +
+                    "ms=${elapsedMs()} htmlLen=${html.length} parsedTracks=${parsedTracks.size} " +
+                    "hasTracksKey=$hasTracksKey hasStreamsKey=$hasStreamsKey hasChallengeHint=$hasChallengeHint"
+            )
+            if (parsedTracks.isEmpty()) {
+                val excerpt = sanitizeExcerpt(html, maxLen = 160)
+                val emptyErr = MiruroSearchException(
+                    kind = MiruroFailureKind.PARSE_ERROR,
+                    message = "No playable tracks parsed from Miruro watch page (htmlLen=${html.length}, hasTracks=$hasTracksKey, hasStreams=$hasStreamsKey, transport=${activeTransport.transportName})."
+                )
+                lastStreamResolutionError = emptyErr
+                safeLog(
+                    Log.WARN,
+                    "[MiruroResolver] stage=EXTRACT_EMPTY seq=2 ep=$epNo host=${MiruroDiagnosticsSanitizer.sanitizeHost(pageUrl)} " +
+                        "htmlLen=${html.length} hasTracksKey=$hasTracksKey hasStreamsKey=$hasStreamsKey " +
+                        "excerpt=$excerpt"
+                )
+                return@withContext null
+            }
 
             val availableModes = LinkedHashSet<String>()
             if (parsedTracks.any { it.trackKind == "ssub" || it.trackKind == "sub" }) {
@@ -593,11 +632,12 @@ class MiruroProvider(
             for (kind in wantedKinds) {
                 val trackBlock = parsedTracks.firstOrNull { it.trackKind == kind } ?: continue
                 for (server in trackBlock.servers) {
+                    val subtitleFallbackReferer = server.referer.takeIf { MiruroHostPolicy.isMiruroUrl(it) }.orEmpty()
                     val resolvedSubtitles = server.subtitles.mapNotNull { sub ->
                         val resolvedSubUrl = MiruroUrlResolver.resolveMediaUrl(
                             rawUrl = sub.url,
                             baseUrl = pageUrl,
-                            fallbackReferer = server.referer
+                            fallbackReferer = subtitleFallbackReferer
                         ) ?: return@mapNotNull null
                         sub.copy(url = resolvedSubUrl)
                     }
@@ -622,13 +662,31 @@ class MiruroProvider(
                         if (isHls) {
                             val isMiruroHost = MiruroHostPolicy.isMiruroHttpsUrl(streamUrl)
                             val useBrowserScoped = isMiruroHost && scopedFetcher != null
+                            val activeProxyLabel = if (useBrowserScoped) "GECKO" else formatProxySummary(activeStreamClient.proxy)
+                            val cookieCount = if (isMiruroHost) MiruroScopedCookieJar.sharedStore.cookieCountFor(streamUrl) else 0
+                            safeLog(
+                                Log.INFO,
+                                "[MiruroResolver] stage=CANDIDATE seq=3 ep=$epNo kind=$kind server=${server.name} " +
+                                    "host=${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)} isMiruroHost=$isMiruroHost " +
+                                    "route=${if (useBrowserScoped) "GECKO" else "OKHTTP"} proxy=$activeProxyLabel " +
+                                    "hasOkHttpCookies=${cookieCount > 0} subs=${resolvedSubtitles.size} " +
+                                    MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                            )
                             val playlistText = try {
-                                if (useBrowserScoped && scopedFetcher != null) {
+                                if (isMiruroHost && scopedFetcher != null) {
                                     val resp = scopedFetcher.fetch(streamUrl, headers)
                                     val looksChallenge = MiruroChallengeDetector.isChallengeResponse(
                                         httpCode = resp.httpCode,
                                         headers = resp.headers,
                                         body = resp.body
+                                    )
+                                    safeLog(
+                                        if (resp.httpCode in 200..299 && !looksChallenge) Log.INFO else Log.WARN,
+                                        "[MiruroResolver] stage=PLAYLIST_GECKO seq=4 ep=$epNo " +
+                                            "host=${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)} " +
+                                            "status=${resp.httpCode} cf=$looksChallenge ct=${resp.contentType.orEmpty()} " +
+                                            "bodyLen=${resp.body.length} hasM3u=${resp.body.contains("#EXTM3U")} " +
+                                            MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
                                     )
                                     if (looksChallenge) {
                                         val ex = MiruroSearchException(
@@ -637,25 +695,14 @@ class MiruroProvider(
                                             httpCode = resp.httpCode
                                         )
                                         challengeEncountered = ex
-                                        safeLog(
-                                            Log.WARN,
-                                            "Miruro playlist challenge url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
-                                                "status=${resp.httpCode} browserBacked=true " +
-                                                MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
-                                        )
                                         continue
                                     }
                                     if (resp.httpCode !in 200..299) {
                                         lastPlaylistFailure = MiruroSearchException(
                                             kind = MiruroFailureKind.HTTP_ERROR,
-                                            message = "Miruro stream playlist failed (HTTP ${resp.httpCode}).",
-                                            httpCode = resp.httpCode
-                                        )
-                                        safeLog(
-                                            Log.WARN,
-                                            "Miruro playlist error url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
-                                                "status=${resp.httpCode} browserBacked=true " +
-                                                MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                                            message = "Miruro playlist HTTP ${resp.httpCode} via GECKO (${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)}).",
+                                            httpCode = resp.httpCode,
+                                            contentType = resp.contentType
                                         )
                                         continue
                                     }
@@ -673,30 +720,55 @@ class MiruroProvider(
                                 challengeEncountered = ex
                                 safeLog(
                                     Log.WARN,
-                                    "Miruro playlist Cloudflare block url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
-                                        "browserBacked=$useBrowserScoped " +
-                                        MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                                    "[MiruroResolver] stage=PLAYLIST_CF seq=4 ep=$epNo " +
+                                        "host=${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)} " +
+                                        "route=${if (useBrowserScoped) "GECKO" else "OKHTTP"} proxy=$activeProxyLabel " +
+                                        "hasOkHttpCookies=${cookieCount > 0} " +
+                                        MiruroDiagnosticsSanitizer.headerPresenceSummary(headers),
+                                    cf
                                 )
                                 continue
                             } catch (e: Exception) {
+                                val httpCode = Regex("""HTTP (\d{3})""").find(e.message.orEmpty())?.groupValues?.getOrNull(1)?.toIntOrNull()
+                                val failureKind = when {
+                                    e is SocketTimeoutException -> MiruroFailureKind.TIMEOUT
+                                    httpCode != null -> MiruroFailureKind.HTTP_ERROR
+                                    else -> MiruroFailureKind.NETWORK_ERROR
+                                }
+                                val detailMsg = if (httpCode != null) {
+                                    "Playlist HTTP $httpCode via $activeProxyLabel (${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)}, hasOkHttpCookies=${cookieCount > 0})"
+                                } else {
+                                    "Playlist ${e.javaClass.simpleName} via $activeProxyLabel (${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)}): ${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty(), 120)}"
+                                }
                                 lastPlaylistFailure = MiruroSearchException(
-                                    kind = if (e is SocketTimeoutException) MiruroFailureKind.TIMEOUT else MiruroFailureKind.NETWORK_ERROR,
-                                    message = "Failed to fetch Miruro playlist: ${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty())}",
+                                    kind = failureKind,
+                                    message = detailMsg,
+                                    httpCode = httpCode,
                                     cause = e
                                 )
                                 safeLog(
                                     Log.WARN,
-                                    "Miruro playlist fetch failed url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
-                                        "browserBacked=$useBrowserScoped error=${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty())} " +
-                                        MiruroDiagnosticsSanitizer.headerPresenceSummary(headers)
+                                    "[MiruroResolver] stage=PLAYLIST_FAIL seq=4 ep=$epNo " +
+                                        "host=${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)} " +
+                                        "route=${if (useBrowserScoped) "GECKO" else "OKHTTP"} proxy=$activeProxyLabel " +
+                                        "kind=$failureKind httpCode=$httpCode errType=${e.javaClass.simpleName} " +
+                                        "err=${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty())}",
+                                    e
                                 )
                                 continue
                             }
                             if (!playlistText.contains("#EXTM3U")) {
+                                val excerpt = sanitizeExcerpt(playlistText, maxLen = 160)
+                                lastPlaylistFailure = MiruroSearchException(
+                                    kind = MiruroFailureKind.UNEXPECTED_FORMAT,
+                                    message = "Playlist response was not M3U8 via $activeProxyLabel (${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)}, bodyLen=${playlistText.length})."
+                                )
                                 safeLog(
                                     Log.WARN,
-                                    "Miruro playlist non-M3U url=${MiruroDiagnosticsSanitizer.sanitizeUrl(streamUrl)} " +
-                                        "browserBacked=$useBrowserScoped"
+                                    "[MiruroResolver] stage=PLAYLIST_NON_M3U seq=4 ep=$epNo " +
+                                        "host=${MiruroDiagnosticsSanitizer.sanitizeHost(streamUrl)} " +
+                                        "route=${if (useBrowserScoped) "GECKO" else "OKHTTP"} proxy=$activeProxyLabel " +
+                                        "bodyLen=${playlistText.length} excerpt=$excerpt"
                                 )
                                 continue
                             }
@@ -772,6 +844,12 @@ class MiruroProvider(
 
             if (candidates.isEmpty()) {
                 val fatal = challengeEncountered ?: lastPlaylistFailure
+                safeLog(
+                    Log.WARN,
+                    "[MiruroResolver] stage=RESULT status=FAILED ep=$epNo " +
+                        "failureKind=${fatal?.kind ?: "NO_CANDIDATES"} httpCode=${fatal?.httpCode} " +
+                        "reason=${MiruroDiagnosticsSanitizer.sanitizeText(fatal?.message ?: "no usable stream candidates")}"
+                )
                 if (fatal != null) {
                     lastStreamResolutionError = fatal
                     if (fatal.kind == MiruroFailureKind.CLOUDFLARE_CHALLENGE) {
@@ -788,6 +866,22 @@ class MiruroProvider(
                     .thenByDescending { it.stream.subtitles.isNotEmpty() }
             ).first()
 
+            val subHosts = best.stream.subtitles
+                .map { MiruroDiagnosticsSanitizer.sanitizeHost(it.url) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(",")
+            safeLog(
+                Log.INFO,
+                "[MiruroResolver] stage=RESULT seq=5 status=OK ep=$epNo ms=${elapsedMs()} " +
+                    "kind=${best.trackKind} quality=${best.stream.quality} " +
+                    "streamHost=${MiruroDiagnosticsSanitizer.sanitizeHost(best.stream.url)} " +
+                    "audioVariants=${best.stream.availableAudioVariants.size} " +
+                    "hasSeparateAudio=${best.stream.hasSeparateAudioTracks} " +
+                    "subs=${best.stream.subtitles.size} subHosts=[$subHosts] " +
+                    "proxy=${formatProxySummary(activeStreamClient.proxy)} " +
+                    MiruroDiagnosticsSanitizer.headerPresenceSummary(best.stream.headers)
+            )
             best.stream
         } catch (ce: CancellationException) {
             throw ce
@@ -799,22 +893,34 @@ class MiruroProvider(
                 cause = cf
             )
             lastStreamResolutionError = ex
-            safeLog(Log.WARN, "Miruro resolveStream blocked by Cloudflare challenge.")
+            safeLog(Log.WARN, "[MiruroResolver] stage=EXCEPTION status=CF ep=$epNo ms=${elapsedMs()}", cf)
             throw ex
         } catch (me: MiruroSearchException) {
             lastStreamResolutionError = me
             if (me.kind == MiruroFailureKind.CLOUDFLARE_CHALLENGE) {
                 throw me
             }
-            safeLog(Log.WARN, "Miruro resolveStream failed kind=${me.kind} status=${me.httpCode}")
+            safeLog(
+                Log.WARN,
+                "[MiruroResolver] stage=EXCEPTION status=SEARCH_EX ep=$epNo ms=${elapsedMs()} " +
+                    "kind=${me.kind} httpCode=${me.httpCode} " +
+                    "msg=${MiruroDiagnosticsSanitizer.sanitizeText(me.message)}",
+                me
+            )
             null
         } catch (error: Exception) {
             lastStreamResolutionError = MiruroSearchException(
                 kind = if (error is SocketTimeoutException) MiruroFailureKind.TIMEOUT else MiruroFailureKind.NETWORK_ERROR,
-                message = "Miruro stream resolution failed: ${MiruroDiagnosticsSanitizer.sanitizeText(error.message.orEmpty())}",
+                message = "${error.javaClass.simpleName}: ${MiruroDiagnosticsSanitizer.sanitizeText(error.message.orEmpty(), 140)}",
                 cause = error
             )
-            safeLog(Log.ERROR, "Miruro resolveStream failed safely: ${MiruroDiagnosticsSanitizer.sanitizeText(error.message.orEmpty())}", error)
+            safeLog(
+                Log.ERROR,
+                "[MiruroResolver] stage=EXCEPTION status=ERROR ep=$epNo ms=${elapsedMs()} " +
+                    "errType=${error.javaClass.simpleName} " +
+                    "err=${MiruroDiagnosticsSanitizer.sanitizeText(error.message.orEmpty())}",
+                error
+            )
             null
         }
     }
@@ -1115,10 +1221,11 @@ class MiruroProvider(
                                 origin = origin,
                                 streams = parsedStreams,
                                 subtitles = provSubtitles.map { sub ->
+                                    val subFallbackReferer = referer.takeIf { MiruroHostPolicy.isMiruroUrl(it) }.orEmpty()
                                     val resolvedSub = MiruroUrlResolver.resolveMediaUrl(
                                         rawUrl = sub.url,
                                         baseUrl = pageBaseUrl,
-                                        fallbackReferer = referer
+                                        fallbackReferer = subFallbackReferer
                                     ) ?: sub.url
                                     sub.copy(url = resolvedSub)
                                 }
@@ -1148,16 +1255,23 @@ class MiruroProvider(
             val entries = splitTopLevelObjects(block)
                 .ifEmpty { block.split(Regex("""\}\s*,\s*\{""")) }
             for (raw in entries) {
-                val fileUrl = findJsField(raw, "file") ?: findJsField(raw, "url") ?: continue
+                val fileUrl = findJsField(raw, "file")
+                    ?: findJsField(raw, "url")
+                    ?: findJsField(raw, "src")
+                    ?: continue
                 val unescaped = unescapeJsString(fileUrl)
                 val cleanUrl = MiruroUrlResolver.resolveMediaUrl(
                     rawUrl = unescaped,
                     baseUrl = pageBaseUrl
                 ) ?: unescaped
                 if (cleanUrl.isBlank() || !seenUrls.add(cleanUrl)) continue
-                val lang = findJsField(raw, "language").orEmpty().ifBlank { "und" }
-                val label = findJsField(raw, "label").orEmpty().ifBlank { lang }
-                val isDefault = raw.contains(Regex("""(?:default|"default")\s*:\s*true"""))
+                val lang = (findJsField(raw, "language") ?: findJsField(raw, "lang"))
+                    .orEmpty()
+                    .ifBlank { "und" }
+                val label = (findJsField(raw, "label") ?: findJsField(raw, "name"))
+                    .orEmpty()
+                    .ifBlank { lang }
+                val isDefault = raw.contains(Regex("""(?:default|"default"|'default')\s*:\s*true"""))
                 tracks.add(
                     com.example.data.models.SubtitleTrack(
                         language = lang,
@@ -1324,29 +1438,113 @@ class MiruroProvider(
         }
     }
 
+    internal fun formatProxySummary(proxy: Proxy?): String {
+        if (proxy == null || proxy.type() == Proxy.Type.DIRECT) return "DIRECT"
+        val addr = proxy.address() as? InetSocketAddress
+        return if (addr != null) "${proxy.type()}:${addr.port}" else proxy.type().name
+    }
+
     private fun fetchRawWithHeaders(
         streamClient: OkHttpClient,
         url: String,
         headers: Map<String, String>
     ): String {
         val sanitizedHeaders = MiruroHeaderPolicy.sanitizeHeadersForDestination(url, headers)
+        val sanitizedTarget = MiruroDiagnosticsSanitizer.sanitizeUrl(url)
+        val targetHost = MiruroDiagnosticsSanitizer.sanitizeHost(url)
+        val proxySummary = formatProxySummary(streamClient.proxy)
+        val dnsEvents = mutableListOf<String>()
+        val connectEvents = mutableListOf<String>()
+        var tlsSummary = "none"
+
+        val instrumentedClient = streamClient.newBuilder()
+            .eventListener(object : EventListener() {
+                override fun dnsStart(call: Call, domainName: String) {
+                    dnsEvents.add("start:$domainName")
+                }
+
+                override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
+                    dnsEvents.add("ok:$domainName(${inetAddressList.size})")
+                }
+
+                override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                    connectEvents.add("${proxy.type()}:${inetSocketAddress.port}")
+                }
+
+                override fun secureConnectEnd(call: Call, handshake: okhttp3.Handshake?) {
+                    tlsSummary = handshake?.tlsVersion?.javaName ?: "ok"
+                }
+
+                override fun connectFailed(
+                    call: Call,
+                    inetSocketAddress: InetSocketAddress,
+                    proxy: Proxy,
+                    protocol: okhttp3.Protocol?,
+                    ioe: IOException
+                ) {
+                    connectEvents.add("fail:${proxy.type()}:${ioe.javaClass.simpleName}")
+                }
+            })
+            .build()
+
         val builder = Request.Builder().url(url)
         sanitizedHeaders.forEach { (k, v) -> builder.header(k, v) }
         if (MiruroHeaderPolicy.findHeaderIgnoreCase(sanitizedHeaders, "User-Agent").isNullOrBlank()) {
             val fallbackUa = runCatching { userAgentProvider() }.getOrNull()?.takeIf { it.isNotBlank() } ?: USER_AGENT
             builder.header("User-Agent", fallbackUa)
         }
-        streamClient.newCall(builder.build()).execute().use { response ->
-            val respHeaders = LinkedHashMap<String, String>()
-            response.headers.forEach { pair -> respHeaders[pair.first] = pair.second }
-            val body = response.body?.string().orEmpty()
-            if (MiruroChallengeDetector.isChallengeResponse(response.code, respHeaders, body)) {
-                throw CloudflareBlockedException("Miruro resource requires browser verification (HTTP ${response.code}).")
+        try {
+            instrumentedClient.newCall(builder.build()).execute().use { response ->
+                val redirects = mutableListOf<String>()
+                var prior = response.priorResponse
+                while (prior != null) {
+                    val loc = prior.header("Location")?.let { MiruroDiagnosticsSanitizer.sanitizeUrl(it) }
+                    redirects.add("${prior.code}->${loc ?: "n/a"}")
+                    prior = prior.priorResponse
+                }
+                val respHeaders = LinkedHashMap<String, String>()
+                response.headers.forEach { pair -> respHeaders[pair.first] = pair.second }
+                val body = response.body?.string().orEmpty()
+                val contentType = response.header("Content-Type").orEmpty()
+                val isChallenge = MiruroChallengeDetector.isChallengeResponse(response.code, respHeaders, body)
+                val finalSanitized = MiruroDiagnosticsSanitizer.sanitizeUrl(response.request.url.toString())
+                val excerptSuffix = if (!response.isSuccessful || isChallenge || !body.contains("#EXTM3U")) {
+                    " excerpt=${sanitizeExcerpt(body, maxLen = 160)}"
+                } else {
+                    ""
+                }
+                safeLog(
+                    if (response.isSuccessful && !isChallenge) Log.INFO else Log.WARN,
+                    "[MiruroResolver] stage=PLAYLIST_HTTP method=GET host=$targetHost url=$sanitizedTarget " +
+                        "final=$finalSanitized status=${response.code} ct=$contentType cf=$isChallenge " +
+                        "proxy=$proxySummary dns=[${dnsEvents.joinToString(",")}] " +
+                        "connect=[${connectEvents.joinToString(",")}] tls=$tlsSummary " +
+                        "redirects=[${redirects.reversed().joinToString(",")}] " +
+                        "bodyLen=${body.length} hasM3u=${body.contains("#EXTM3U")} " +
+                        MiruroDiagnosticsSanitizer.headerPresenceSummary(sanitizedHeaders) +
+                        excerptSuffix
+                )
+                if (isChallenge) {
+                    throw CloudflareBlockedException("Miruro resource requires browser verification (HTTP ${response.code}).")
+                }
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code} fetching $sanitizedTarget")
+                }
+                return body
             }
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} fetching ${MiruroDiagnosticsSanitizer.sanitizeUrl(url)}")
-            }
-            return body
+        } catch (ce: CloudflareBlockedException) {
+            throw ce
+        } catch (e: Exception) {
+            safeLog(
+                Log.WARN,
+                "[MiruroResolver] stage=PLAYLIST_ERROR method=GET host=$targetHost url=$sanitizedTarget " +
+                    "proxy=$proxySummary dns=[${dnsEvents.joinToString(",")}] " +
+                    "connect=[${connectEvents.joinToString(",")}] tls=$tlsSummary " +
+                    "errType=${e.javaClass.simpleName} " +
+                    "err=${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty())}",
+                e
+            )
+            throw e
         }
     }
 
@@ -1579,9 +1777,11 @@ class MiruroProvider(
     private fun isJsIdentPart(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_' || ch == '$'
 
     private fun findJsField(text: String, key: String): String? {
-        val pattern = Pattern.compile("""(?:^|[,{;\s])"?${Pattern.quote(key)}"?\s*:\s*"((?:\\.|[^"\\])*)"""")
+        val pattern = Pattern.compile(
+            """(?:^|[,{;\s])["']?${Pattern.quote(key)}["']?\s*:\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')"""
+        )
         val matcher = pattern.matcher(text)
-        return if (matcher.find()) matcher.group(1) else null
+        return if (matcher.find()) matcher.group(1) ?: matcher.group(2) else null
     }
 
     private fun extractOriginFromUrl(url: String): String {

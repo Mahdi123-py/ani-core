@@ -1677,7 +1677,9 @@ class MiruroGeckoManager private constructor(private val appContext: Context) : 
             .method("GET")
             .cacheMode(WebRequest.CACHE_MODE_DEFAULT)
 
-        // Forward only legitimate non-credential headers; Gecko supplies authoritative UA & cookies.
+        // Forward only legitimate non-credential headers deduplicated case-insensitively;
+        // Gecko supplies authoritative UA & cookies.
+        val dedupedHeaders = LinkedHashMap<String, Pair<String, String>>()
         headers.forEach { (rawKey, rawValue) ->
             val k = rawKey.trim()
             val v = rawValue.trim()
@@ -1686,6 +1688,10 @@ class MiruroGeckoManager private constructor(private val appContext: Context) : 
             if (lk == "user-agent" || lk == "cookie" || lk == "host" || lk == "content-length") {
                 return@forEach
             }
+            dedupedHeaders.remove(lk)
+            dedupedHeaders[lk] = k to v
+        }
+        dedupedHeaders.values.forEach { (k, v) ->
             builder.addHeader(k, v)
         }
 

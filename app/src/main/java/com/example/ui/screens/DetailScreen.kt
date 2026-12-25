@@ -459,7 +459,19 @@ fun DetailScreen(
                         onPlayStream(stream, ep.number, ep.title, finalResumePos)
                     }
                 } else {
-                    errorMessage = "Could not resolve stream for ${ep.title}."
+                    val failureDetail = if (ep.source == AnimeSource.MIRURO ||
+                        activeAnime.source == AnimeSource.MIRURO ||
+                        activeAnime.source == AnimeSource.ANIMEKO
+                    ) {
+                        repository.getLastMiruroStreamError()?.message?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                    errorMessage = if (failureDetail != null) {
+                        "Could not resolve stream for ${ep.title}: $failureDetail"
+                    } else {
+                        "Could not resolve stream for ${ep.title}."
+                    }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce

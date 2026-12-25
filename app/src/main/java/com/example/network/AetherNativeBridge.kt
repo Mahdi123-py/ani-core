@@ -57,6 +57,98 @@ class AetherNativeBridge(private val context: Context) {
         private val SENSITIVE_QUERY_REGEX = Regex("([?&](?:token|api_key|apikey|key|secret|auth|sig|signature|cookie|session)=)([^&\\s]+)", RegexOption.IGNORE_CASE)
         private val SENSITIVE_HEADER_REGEX = Regex("(Authorization|Cookie|Set-Cookie)\\s*:\\s*(?:(?:Bearer|Basic|Digest|Token)\\s+)?\\S+", RegexOption.IGNORE_CASE)
 
+        internal val INHERITED_PROXY_ENV_KEYS = listOf(
+            "AETHER_UPSTREAM",
+            "AETHER_HTTP_PROXY",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy"
+        )
+
+        /**
+         * Strips any inherited outbound proxy environment variables (without logging their values)
+         * before applying the explicitly mapped Aether configuration.
+         *
+         * Returns the names of removed keys for non-sensitive diagnostic logging.
+         */
+        internal fun scrubAndApplyProcessEnv(
+            env: MutableMap<String, String>,
+            mappedEnv: Map<String, String>,
+            filesDir: String,
+            cacheDir: String
+        ): List<String> {
+            val removedKeys = mutableListOf<String>()
+            for (key in INHERITED_PROXY_ENV_KEYS) {
+                if (env.containsKey(key)) {
+                    env.remove(key)
+                    removedKeys.add(key)
+                }
+            }
+            env.putAll(mappedEnv)
+            if (!mappedEnv.containsKey("NO_PROXY") && env["NO_PROXY"].isNullOrBlank()) {
+                env["NO_PROXY"] = "127.0.0.1,localhost"
+            }
+            env["HOME"] = filesDir
+            env["TMPDIR"] = cacheDir
+            env["RUST_BACKTRACE"] = "1"
+            return removedKeys
+        }
+
+        /**
+         * Computes a startup watchdog deadline that accommodates Aether's real endpoint-discovery
+         * scan budgets (plus multi-profile retry margin) rather than killing discovery mid-scan.
+         */
+        internal fun computeStartupDeadlineSecs(
+            aetherAdvancedConfig: AetherAdvancedConfig,
+            basicScanMode: AetherScanMode
+        ): Int {
+            val effectiveScanMode = if (aetherAdvancedConfig.isAdvancedModeEnabled) {
+                aetherAdvancedConfig.scanMode
+            } else {
+                basicScanMode
+            }
+            val effectiveProtocol = if (aetherAdvancedConfig.isAdvancedModeEnabled) {
+                aetherAdvancedConfig.protocol
+            } else {
+                AetherProtocol.WIREGUARD
+            }
+            val isMasqueCarrier = effectiveProtocol == AetherProtocol.MASQUE ||
+                effectiveProtocol == AetherProtocol.MIM ||
+                (effectiveProtocol == AetherProtocol.GOOL && !aetherAdvancedConfig.gool.classicMode)
+
+            val scanBudgetSecs = when (effectiveScanMode) {
+                AetherScanMode.TURBO -> 60
+                AetherScanMode.VERIFIED -> 90
+                AetherScanMode.BALANCED -> if (isMasqueCarrier) 150 else 120
+                AetherScanMode.IRONCLAD -> 210
+                AetherScanMode.THOROUGH -> 320
+            }
+            return if (aetherAdvancedConfig.isAdvancedModeEnabled) {
+                val configuredBudget = aetherAdvancedConfig.masque.startupSecs +
+                    aetherAdvancedConfig.wireGuard.validateSecs + 60
+                maxOf(scanBudgetSecs, configuredBudget)
+            } else {
+                scanBudgetSecs
+            }
+        }
+
+        internal fun isDiscoveryFailureMessage(lowerMsg: String): Boolean =
+            lowerMsg.contains("no usable warp endpoint") ||
+                lowerMsg.contains("no usable wireguard endpoint") ||
+                lowerMsg.contains("no usable masque gateway") ||
+                lowerMsg.contains("found no data-plane endpoint") ||
+                lowerMsg.contains("failed with every aethernoize profile") ||
+                lowerMsg.contains("no longer answers")
+
+        internal fun isLocalListenerMessage(lowerMsg: String): Boolean =
+            lowerMsg.contains("socks5 server listening on") ||
+                lowerMsg.contains("http proxy listening on") ||
+                lowerMsg.contains("ignoring an unparsable http proxy address") ||
+                lowerMsg.contains("already in use")
+
         /**
          * Reads the ELF header (`e_machine`) of [file] and returns the corresponding Android ABI name,
          * or `null` if the file does not exist, cannot be read, or is not a recognized ELF binary.
@@ -177,7 +269,7 @@ class AetherNativeBridge(private val context: Context) {
     private var lastApiUsesHttpProxy: Boolean = false
 
     @Volatile
-    private var activeProviderHttpPort: Int = PROVIDER_HTTP_PORT
+    private var activeProviderHttpPort: Int = 0
 
     private val providerHttpProxyReady = AtomicBoolean(false)
 
@@ -336,7 +428,7 @@ class AetherNativeBridge(private val context: Context) {
         val discoveredAether = getAetherBinary()
         val discoveredPsiphon = getPsiphonBinary()
         lastApiUsesHttpProxy = enableApiTunnel && (discoveredPsiphon == null || !discoveredPsiphon.exists())
-        activeProviderHttpPort = if (lastApiUsesHttpProxy) API_PORT else PROVIDER_HTTP_PORT
+        activeProviderHttpPort = if (lastApiUsesHttpProxy) API_PORT else 0
         providerHttpProxyReady.set(false)
 
         if (simulateFailure) {
@@ -368,13 +460,23 @@ class AetherNativeBridge(private val context: Context) {
             config = aetherAdvancedConfig,
             basicScanMode = scanMode,
             nativeLibDir = nativeLibDir,
-            providerHttpPort = activeProviderHttpPort
+            providerHttpPort = null
         )
 
         val redactedArgs = redactCommandArgs(mapped.commandArgs)
         onCoreLog(
             createCoreLogEntry(
                 "[*] Launching Aether v$AETHER_VERSION (epoch=$myEpoch): ${redactedArgs.joinToString(" ")}",
+                isError = false,
+                level = "INFO"
+            )
+        )
+        onCoreLog(
+            createCoreLogEntry(
+                "[*] Listener config: local SOCKS5=$PROVIDER_HOST:$PROVIDER_PORT, " +
+                    "local provider HTTP CONNECT=disabled, " +
+                    "API HTTP fallback=${if (lastApiUsesHttpProxy) "$PROVIDER_HOST:$API_PORT" else "disabled"}, " +
+                    "outbound upstream=none (direct discovery)",
                 isError = false,
                 level = "INFO"
             )
@@ -473,7 +575,8 @@ class AetherNativeBridge(private val context: Context) {
 
         val isApiHttpProxy = lastApiUsesHttpProxy
         monitorJob = coroutineScope.launch(Dispatchers.IO) {
-            var lastErrorLine: String? = null
+            var lastFatalErrorLine: String? = null
+            var lastWarningLine: String? = null
             val providerConnected = AtomicBoolean(false)
             val apiConnected = AtomicBoolean(false)
             val timedOut = AtomicBoolean(false)
@@ -485,10 +588,21 @@ class AetherNativeBridge(private val context: Context) {
                     .redirectErrorStream(true)
 
                 val env = pb.environment()
-                env.putAll(mapped.environmentVars)
-                env["HOME"] = context.filesDir.absolutePath
-                env["TMPDIR"] = context.cacheDir.absolutePath
-                env["RUST_BACKTRACE"] = "1"
+                val scrubbedKeys = scrubAndApplyProcessEnv(
+                    env = env,
+                    mappedEnv = mapped.environmentVars,
+                    filesDir = context.filesDir.absolutePath,
+                    cacheDir = context.cacheDir.absolutePath
+                )
+                if (scrubbedKeys.isNotEmpty()) {
+                    onCoreLog(
+                        createCoreLogEntry(
+                            "[*] Cleared inherited outbound proxy env var(s): ${scrubbedKeys.joinToString(", ")}",
+                            isError = false,
+                            level = "INFO"
+                        )
+                    )
+                }
 
                 val process = pb.start()
                 currentProcess = process
@@ -500,20 +614,28 @@ class AetherNativeBridge(private val context: Context) {
                 isRunning.set(true)
                 onReadinessStageChanged?.invoke(ProxyReadinessStage.PROCESS_STARTED, null)
 
-                // Startup watchdog: fail cleanly if tunnel does not validate and pass readiness probe in time
-                val startupDeadlineSecs = if (aetherAdvancedConfig.isAdvancedModeEnabled) {
-                    (aetherAdvancedConfig.masque.startupSecs + aetherAdvancedConfig.wireGuard.validateSecs + 35).coerceAtLeast(45)
-                } else {
-                    60
-                }
+                // Startup watchdog: sized to Aether's actual endpoint scan budgets so discovery is not killed mid-scan
+                val startupDeadlineSecs = computeStartupDeadlineSecs(aetherAdvancedConfig, scanMode)
+                onCoreLog(
+                    createCoreLogEntry(
+                        "[*] Startup watchdog set to ${startupDeadlineSecs}s for discovery + validation",
+                        isError = false,
+                        level = "INFO"
+                    )
+                )
                 watchdogJob = coroutineScope.launch(Dispatchers.IO) {
                     delay(startupDeadlineSecs * 1000L)
                     if (!providerConnected.get() && sessionEpoch.get() == myEpoch && isRunning.get() && !isStopping.get()) {
                         timedOut.set(true)
-                        val timeoutMsg = lastErrorLine
-                            ?: "Aether tunnel startup timed out after ${startupDeadlineSecs}s without passing SOCKS5+HTTP readiness"
+                        val detail = lastFatalErrorLine ?: lastWarningLine
+                        val timeoutMsg = if (detail != null) {
+                            "Aether tunnel startup timed out after ${startupDeadlineSecs}s (last core message: $detail)"
+                        } else {
+                            "Aether tunnel startup timed out after ${startupDeadlineSecs}s without discovering and validating a usable endpoint"
+                        }
                         onCoreLog(createCoreLogEntry("[-] $timeoutMsg", isError = true, level = "ERROR"))
                         isRunning.set(false)
+                        providerHttpProxyReady.set(false)
                         runCatching { process.destroyForcibly() }
                         onReadinessStageChanged?.invoke(ProxyReadinessStage.FAILED, null)
                         onStateChanged(
@@ -533,10 +655,32 @@ class AetherNativeBridge(private val context: Context) {
                         if (sessionEpoch.get() != myEpoch || isStopping.get()) break
 
                         val entry = parseCoreLogLine(rawLine)
-                        if (entry.isError || entry.level == "WARN") {
-                            lastErrorLine = entry.message
+                        val lowerMsg = entry.message.lowercase(Locale.US)
+                        val isDiscoveryWarn = isDiscoveryFailureMessage(lowerMsg)
+                        if (entry.isError && !isDiscoveryWarn) {
+                            lastFatalErrorLine = entry.message
+                        } else if (entry.isError || entry.level == "WARN") {
+                            lastWarningLine = entry.message
                         }
                         onCoreLog(entry)
+
+                        // Emit clear stage markers separating endpoint discovery from local listener binding
+                        when {
+                            isDiscoveryWarn -> onCoreLog(
+                                createCoreLogEntry(
+                                    "[!] [Stage:Discovery] Endpoint discovery warning (not a local HTTP proxy error)",
+                                    isError = false,
+                                    level = "WARN"
+                                )
+                            )
+                            isLocalListenerMessage(lowerMsg) -> onCoreLog(
+                                createCoreLogEntry(
+                                    "[*] [Stage:Listener] Local proxy listener update: ${entry.message}",
+                                    isError = lowerMsg.contains("already in use") || lowerMsg.contains("unparsable"),
+                                    level = if (lowerMsg.contains("already in use") || lowerMsg.contains("unparsable")) "ERROR" else "INFO"
+                                )
+                            )
+                        }
 
                         // Extract live metrics (edge endpoint and RTT)
                         val edgeMatch = EDGE_REGEX.find(entry.message)
@@ -549,7 +693,6 @@ class AetherNativeBridge(private val context: Context) {
                             )
                         }
 
-                        val lowerMsg = entry.message.lowercase(Locale.US)
                         val indicatesTunnelEstablished =
                             lowerMsg.contains("wireguard tunnel validated") ||
                                 lowerMsg.contains("masque tunnel validated") ||
@@ -585,44 +728,14 @@ class AetherNativeBridge(private val context: Context) {
                                 )
                                 if (sessionEpoch.get() != myEpoch || isStopping.get()) return@launch
                                 if (probe.isReady) {
-                                    // Verify Aether's native HTTP CONNECT listener if bound so OkHttp clients can bypass SOCKS5 overhead
-                                    val httpPort = activeProviderHttpPort
-                                    if (httpPort > 0) {
-                                        val httpProbe = verifyFullProxyReadinessWithRetries(
-                                            host = PROVIDER_HOST,
-                                            port = httpPort,
-                                            probeUrl = readinessProbeUrl,
-                                            isHttpProxy = true,
-                                            maxAttempts = 6,
-                                            delayMs = 200L,
-                                            shouldContinue = { sessionEpoch.get() == myEpoch && !isStopping.get() }
-                                        )
-                                        if (sessionEpoch.get() != myEpoch || isStopping.get()) return@launch
-                                        if (httpProbe.isReady) {
-                                            providerHttpProxyReady.set(true)
-                                            onCoreLog(
-                                                createCoreLogEntry(
-                                                    "[+] Native HTTP CONNECT proxy ready at $PROVIDER_HOST:$httpPort (tcp=${httpProbe.tcpConnectMs}ms, http=${httpProbe.httpMs}ms, code=${httpProbe.httpCode ?: "ok"})",
-                                                    isError = false,
-                                                    level = "INFO"
-                                                )
-                                            )
-                                        } else {
-                                            providerHttpProxyReady.set(false)
-                                            onCoreLog(
-                                                createCoreLogEntry(
-                                                    "[!] Native HTTP CONNECT proxy not ready at $PROVIDER_HOST:$httpPort (${httpProbe.failureKind}); using SOCKS5 at $PROVIDER_HOST:$PROVIDER_PORT",
-                                                    isError = false,
-                                                    level = "WARN"
-                                                )
-                                            )
-                                        }
-                                    }
+                                    // Pure SOCKS5 mode: mark tunnel connected and cancel watchdog immediately
+                                    // once SOCKS5 on PROVIDER_PORT (1819) passes end-to-end readiness.
+                                    providerHttpProxyReady.set(false)
                                     providerConnected.set(true)
                                     watchdogJob?.cancel()
                                     onCoreLog(
                                         createCoreLogEntry(
-                                            "[+] Provider proxy ready at $PROVIDER_HOST:$PROVIDER_PORT (mode=${if (providerHttpProxyReady.get()) "HTTP@$httpPort+SOCKS5" else "SOCKS5"}, stage=${probe.stage}, tcp=${probe.tcpConnectMs}ms, hs=${probe.handshakeMs}ms, http=${probe.httpMs}ms, code=${probe.httpCode ?: "ok"})",
+                                            "[+] Provider SOCKS5 proxy ready at $PROVIDER_HOST:$PROVIDER_PORT (mode=SOCKS5, stage=${probe.stage}, tcp=${probe.tcpConnectMs}ms, hs=${probe.handshakeMs}ms, http=${probe.httpMs}ms, code=${probe.httpCode ?: "ok"})",
                                             isError = false,
                                             level = "INFO"
                                         )
@@ -642,7 +755,7 @@ class AetherNativeBridge(private val context: Context) {
                                 } else {
                                     val probeErr = "Provider proxy failed readiness at $PROVIDER_HOST:$PROVIDER_PORT " +
                                         "(stage=${probe.stage}, kind=${probe.failureKind}): ${probe.errorMessage ?: "no response"}"
-                                    lastErrorLine = probeErr
+                                    lastWarningLine = probeErr
                                     onCoreLog(createCoreLogEntry("[-] $probeErr", isError = true, level = "ERROR"))
                                 }
                             }
@@ -685,7 +798,7 @@ class AetherNativeBridge(private val context: Context) {
                                     } else {
                                         val apiErr = "API proxy failed readiness on $PROVIDER_HOST:$API_PORT " +
                                             "(mode=${if (isApiHttpProxy) "HTTP" else "SOCKS5"}, kind=${apiProbe.failureKind}): ${apiProbe.errorMessage ?: "no response"}"
-                                        lastErrorLine = apiErr
+                                        lastWarningLine = apiErr
                                         onCoreLog(createCoreLogEntry("[-] $apiErr", isError = true, level = "ERROR"))
                                         onStateChanged(
                                             if (providerConnected.get()) VpnState.CONNECTED else VpnState.CONNECTING,
@@ -718,6 +831,7 @@ class AetherNativeBridge(private val context: Context) {
 
                         if (indicatesTunnelDrop && providerConnected.get() && sessionEpoch.get() == myEpoch && !isStopping.get()) {
                             providerConnected.set(false)
+                            providerHttpProxyReady.set(false)
                             providerVerifyJob?.cancel()
                             onReadinessStageChanged?.invoke(ProxyReadinessStage.TUNNEL_ESTABLISHED, null)
                             onStateChanged(
@@ -736,12 +850,14 @@ class AetherNativeBridge(private val context: Context) {
                 providerVerifyJob?.cancel()
                 apiVerifyJob?.cancel()
                 isRunning.set(false)
+                providerHttpProxyReady.set(false)
                 if (aetherProcess === currentProcess) {
                     aetherProcess = null
                 }
 
                 if (!isStopping.get() && !timedOut.get()) {
-                    val failureDetail = lastErrorLine ?: "Aether core process terminated unexpectedly (exit code $exitCode)"
+                    val failureDetail = lastFatalErrorLine ?: lastWarningLine
+                        ?: "Aether core process terminated unexpectedly (exit code $exitCode)"
                     onCoreLog(
                         createCoreLogEntry(
                             "[-] Aether core process exited with code $exitCode: $failureDetail",
@@ -763,6 +879,7 @@ class AetherNativeBridge(private val context: Context) {
                 providerVerifyJob?.cancel()
                 apiVerifyJob?.cancel()
                 isRunning.set(false)
+                providerHttpProxyReady.set(false)
                 if (aetherProcess === currentProcess) {
                     aetherProcess = null
                 }
@@ -1035,8 +1152,9 @@ class AetherNativeBridge(private val context: Context) {
         if (proc != null) {
             runCatching {
                 proc.destroy()
-                if (proc.isAlive) {
+                if (!proc.waitFor(500L, TimeUnit.MILLISECONDS) && proc.isAlive) {
                     proc.destroyForcibly()
+                    proc.waitFor(500L, TimeUnit.MILLISECONDS)
                 }
             }
         }
@@ -1190,6 +1308,7 @@ class AetherNativeBridge(private val context: Context) {
         port: Int,
         probeUrl: String = readinessProbeUrl,
         isHttpProxy: Boolean = false,
+        timeoutMs: Long = 5000L,
         onStage: ((ProxyReadinessStage, ProxyProbeResult?) -> Unit)? = null
     ): ProxyProbeResult {
         val startMs = System.currentTimeMillis()
@@ -1235,7 +1354,7 @@ class AetherNativeBridge(private val context: Context) {
             )
         }
 
-        val httpResult = verifyHttpThroughProxy(host, port, probeUrl, isHttpProxy)
+        val httpResult = verifyHttpThroughProxy(host, port, probeUrl, isHttpProxy, timeoutMs = timeoutMs)
         val totalMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
         return httpResult.copy(
             tcpConnectMs = tcpMs,
@@ -1251,6 +1370,7 @@ class AetherNativeBridge(private val context: Context) {
         isHttpProxy: Boolean,
         maxAttempts: Int = 25,
         delayMs: Long = 300L,
+        timeoutMs: Long = 5000L,
         shouldContinue: () -> Boolean = { true },
         onStage: ((ProxyReadinessStage, ProxyProbeResult?) -> Unit)? = null
     ): ProxyProbeResult {
@@ -1263,7 +1383,7 @@ class AetherNativeBridge(private val context: Context) {
         )
         repeat(maxAttempts) { attempt ->
             if (!shouldContinue()) return lastResult
-            lastResult = verifyFullProxyReadiness(host, port, probeUrl, isHttpProxy, onStage)
+            lastResult = verifyFullProxyReadiness(host, port, probeUrl, isHttpProxy, timeoutMs = timeoutMs, onStage = onStage)
             if (lastResult.isReady) {
                 return lastResult
             }

@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.net.Uri
 import android.os.Looper
+import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
@@ -12,6 +13,7 @@ import com.example.data.anicli.MiruroDiagnosticsSanitizer
 import com.example.data.anicli.MiruroGeckoManager
 import com.example.data.anicli.MiruroHeaderPolicy
 import com.example.data.anicli.MiruroHostPolicy
+import com.example.data.anicli.MiruroProvider
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.io.InputStream
@@ -44,6 +46,112 @@ internal class MiruroRoutingDataSourceFactory(
     }
 }
 
+internal object MiruroRoutingHelpers {
+    private val TEXT_OR_PLAYLIST_CONTENT_HINTS = listOf(
+        "text/",
+        "vtt",
+        "subrip",
+        "srt",
+        "ssa",
+        "ass",
+        "ttml",
+        "xml",
+        "mpegurl",
+        "m3u8",
+        "json"
+    )
+
+    fun prepareMiruroRequestHeaders(
+        urlString: String,
+        defaultHeaders: Map<String, String>,
+        requestHeaders: Map<String, String>,
+        dataSpecPosition: Long,
+        dataSpecLength: Long,
+        defaultBaseUrl: String = MiruroProvider.DEFAULT_BASE_URL
+    ): LinkedHashMap<String, String> {
+        val combined = LinkedHashMap<String, String>()
+        defaultHeaders.forEach { (k, v) -> combined[k] = v }
+        requestHeaders.forEach { (k, v) -> combined[k] = v }
+        val effective = SubtitleLoadSupport.buildMiruroEffectiveHeaders(
+            targetUrl = urlString,
+            headers = combined,
+            defaultBaseUrl = defaultBaseUrl
+        )
+        if (dataSpecPosition > 0L && MiruroHeaderPolicy.findHeaderIgnoreCase(effective, "Range") == null) {
+            val end = if (dataSpecLength != C.LENGTH_UNSET.toLong()) {
+                (dataSpecPosition + dataSpecLength - 1L).toString()
+            } else {
+                ""
+            }
+            effective["Range"] = "bytes=$dataSpecPosition-$end"
+        }
+        return effective
+    }
+
+    /**
+     * Returns true when `Content-Length` cannot safely bound the decompressed stream returned
+     * by GeckoView's Necko engine (e.g., `Content-Encoding: gzip/br/deflate` or text/subtitle/
+     * playlist bodies that GeckoView transparently decompresses while potentially preserving wire
+     * headers).
+     */
+    fun shouldUnsetContentLength(headers: Map<String, String>): Boolean {
+        val contentEncoding = MiruroHeaderPolicy.findHeaderIgnoreCase(headers, "Content-Encoding")
+            ?.trim()
+            ?.lowercase()
+            .orEmpty()
+        if (contentEncoding.isNotBlank() && contentEncoding != "identity") {
+            return true
+        }
+        val contentType = MiruroHeaderPolicy.findHeaderIgnoreCase(headers, "Content-Type")
+            ?.trim()
+            ?.lowercase()
+            .orEmpty()
+        return TEXT_OR_PLAYLIST_CONTENT_HINTS.any { hint -> contentType.contains(hint) }
+    }
+
+    fun resolveBytesRemaining(
+        dataSpecLength: Long,
+        dataSpecPosition: Long,
+        httpCode: Int,
+        headers: Map<String, String>
+    ): Long {
+        if (dataSpecLength != C.LENGTH_UNSET.toLong()) {
+            return dataSpecLength
+        }
+        if (shouldUnsetContentLength(headers)) {
+            return C.LENGTH_UNSET.toLong()
+        }
+        val contentLength = MiruroHeaderPolicy.findHeaderIgnoreCase(headers, "Content-Length")
+            ?.trim()
+            ?.toLongOrNull()
+        return if (contentLength != null && contentLength > 0L) {
+            if (httpCode == 200 && dataSpecPosition > 0L) {
+                (contentLength - dataSpecPosition).coerceAtLeast(0L)
+            } else {
+                contentLength
+            }
+        } else {
+            C.LENGTH_UNSET.toLong()
+        }
+    }
+
+    fun sanitizeResponseHeadersForStream(
+        headers: Map<String, String>,
+        unsetLength: Boolean
+    ): Map<String, List<String>> {
+        val out = LinkedHashMap<String, List<String>>()
+        headers.forEach { (k, v) ->
+            if (unsetLength && (k.equals("content-encoding", ignoreCase = true) ||
+                    k.equals("content-length", ignoreCase = true))
+            ) {
+                return@forEach
+            }
+            out[k] = listOf(v)
+        }
+        return out
+    }
+}
+
 @UnstableApi
 private class MiruroRoutingDataSource(
     private val fallback: DataSource,
@@ -63,45 +171,58 @@ private class MiruroRoutingDataSource(
     override fun open(dataSpec: DataSpec): Long {
         val uri = dataSpec.uri
         val urlString = uri.toString()
-        val shouldUseGecko =
-            MiruroHostPolicy.isMiruroHttpsUrl(urlString) &&
-                geckoManager.hasInitializedRuntime() &&
-                !isVpnConnected() &&
-                Looper.myLooper() != Looper.getMainLooper()
+        val isMiruroHttps = MiruroHostPolicy.isMiruroHttpsUrl(urlString)
+        val hasRuntime = geckoManager.hasInitializedRuntime()
+        val vpnBypass = isVpnConnected()
+        val offMain = Looper.myLooper() != Looper.getMainLooper()
+        val shouldUseGecko = isMiruroHttps && hasRuntime && !vpnBypass && offMain
 
         if (!shouldUseGecko) {
+            if (isMiruroHttps) {
+                Log.d(
+                    TAG,
+                    "[Miruro] mediaRoute=FALLBACK url=${MiruroDiagnosticsSanitizer.sanitizeUrl(urlString)} " +
+                        "runtime=$hasRuntime vpnBypass=$vpnBypass offMain=$offMain"
+                )
+            }
             openedViaGecko = false
             activeDelegate = fallback
             return fallback.open(dataSpec)
         }
 
         transferInitializing(dataSpec)
-        val mergedHeaders = LinkedHashMap<String, String>()
-        defaultHeaders.forEach { (k, v) -> mergedHeaders[k] = v }
-        dataSpec.httpRequestHeaders.forEach { (k, v) -> mergedHeaders[k] = v }
-        if (dataSpec.position > 0L && MiruroHeaderPolicy.findHeaderIgnoreCase(mergedHeaders, "Range") == null) {
-            val end = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                (dataSpec.position + dataSpec.length - 1L).toString()
-            } else {
-                ""
-            }
-            mergedHeaders["Range"] = "bytes=${dataSpec.position}-$end"
-        }
+        val sanitizedHeaders = MiruroRoutingHelpers.prepareMiruroRequestHeaders(
+            urlString = urlString,
+            defaultHeaders = defaultHeaders,
+            requestHeaders = dataSpec.httpRequestHeaders,
+            dataSpecPosition = dataSpec.position,
+            dataSpecLength = dataSpec.length
+        )
 
         val resp = try {
             runBlocking {
                 geckoManager.openMiruroMediaStream(
                     url = urlString,
-                    headers = MiruroHeaderPolicy.sanitizeHeadersForDestination(urlString, mergedHeaders)
+                    headers = sanitizedHeaders
                 )
             }
         } catch (io: IOException) {
+            Log.w(
+                TAG,
+                "[Miruro] mediaRoute=GECKO openFailed url=${MiruroDiagnosticsSanitizer.sanitizeUrl(urlString)} " +
+                    "error=${io.javaClass.simpleName}: ${MiruroDiagnosticsSanitizer.sanitizeText(io.message.orEmpty())}"
+            )
             throw HttpDataSource.HttpDataSourceException(
                 io,
                 dataSpec,
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN
             )
         } catch (e: Exception) {
+            Log.w(
+                TAG,
+                "[Miruro] mediaRoute=GECKO openError url=${MiruroDiagnosticsSanitizer.sanitizeUrl(urlString)} " +
+                    "error=${e.javaClass.simpleName}: ${MiruroDiagnosticsSanitizer.sanitizeText(e.message.orEmpty())}"
+            )
             throw HttpDataSource.HttpDataSourceException(
                 IOException("Miruro browser stream open failed (${MiruroDiagnosticsSanitizer.sanitizeUrl(urlString)})", e),
                 dataSpec,
@@ -112,6 +233,12 @@ private class MiruroRoutingDataSource(
         if (resp.httpCode !in 200..299) {
             val headerLists = resp.headers.mapValues { listOf(it.value) }
             val code = resp.httpCode
+            Log.w(
+                TAG,
+                "[Miruro] mediaRoute=GECKO status=$code url=${MiruroDiagnosticsSanitizer.sanitizeUrl(urlString)} " +
+                    "ct=${resp.contentType.orEmpty()} " +
+                    MiruroDiagnosticsSanitizer.headerPresenceSummary(sanitizedHeaders)
+            )
             runCatching { resp.close() }
             throw HttpDataSource.InvalidResponseCodeException(
                 code,
@@ -140,27 +267,27 @@ private class MiruroRoutingDataSource(
             }
         }
 
+        val unsetLength = dataSpec.length == C.LENGTH_UNSET.toLong() &&
+            MiruroRoutingHelpers.shouldUnsetContentLength(resp.headers)
+
         activeStreamResponse = resp
         activeInputStream = stream
         currentUri = Uri.parse(resp.finalUrl.ifBlank { urlString })
-        responseHeaders = resp.headers.mapValues { listOf(it.value) }
-        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            dataSpec.length
-        } else {
-            val contentLength = resp.headers.entries
-                .firstOrNull { it.key.equals("content-length", ignoreCase = true) }
-                ?.value
-                ?.toLongOrNull()
-            if (contentLength != null && contentLength >= 0L) {
-                if (resp.httpCode == 200 && dataSpec.position > 0L) {
-                    (contentLength - dataSpec.position).coerceAtLeast(0L)
-                } else {
-                    contentLength
-                }
-            } else {
-                C.LENGTH_UNSET.toLong()
-            }
-        }
+        responseHeaders = MiruroRoutingHelpers.sanitizeResponseHeadersForStream(resp.headers, unsetLength)
+        bytesRemaining = MiruroRoutingHelpers.resolveBytesRemaining(
+            dataSpecLength = dataSpec.length,
+            dataSpecPosition = dataSpec.position,
+            httpCode = resp.httpCode,
+            headers = resp.headers
+        )
+        Log.d(
+            TAG,
+            "[Miruro] mediaRoute=GECKO status=${resp.httpCode} url=${MiruroDiagnosticsSanitizer.sanitizeUrl(urlString)} " +
+                "ct=${resp.contentType.orEmpty()} " +
+                "ce=${MiruroHeaderPolicy.findHeaderIgnoreCase(resp.headers, "Content-Encoding").orEmpty()} " +
+                "bytesRemaining=$bytesRemaining unsetLength=$unsetLength " +
+                MiruroDiagnosticsSanitizer.headerPresenceSummary(sanitizedHeaders)
+        )
         openedViaGecko = true
         transferStarted(dataSpec)
         return bytesRemaining
@@ -180,9 +307,6 @@ private class MiruroRoutingDataSource(
         }
         val bytesRead = stream.read(buffer, offset, maxRead)
         if (bytesRead == -1) {
-            if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-                return C.RESULT_END_OF_INPUT
-            }
             return C.RESULT_END_OF_INPUT
         }
         if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
@@ -217,5 +341,9 @@ private class MiruroRoutingDataSource(
             activeDelegate?.close()
             activeDelegate = null
         }
+    }
+
+    private companion object {
+        const val TAG = "MiruroRoutingDS"
     }
 }

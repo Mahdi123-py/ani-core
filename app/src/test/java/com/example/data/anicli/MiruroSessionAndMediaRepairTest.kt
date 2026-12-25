@@ -34,6 +34,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -671,5 +673,238 @@ class MiruroSessionAndMediaRepairTest {
         val sanitizedText = MiruroDiagnosticsSanitizer.sanitizeText(rawText)
         assertFalse(sanitizedText.contains("SUPER_SECRET_COOKIE"))
         assertFalse(sanitizedText.contains("MY_JWT_TOKEN"))
+    }
+
+    // 21. Empty watch-page tracks record PARSE_ERROR on AnimeRepository.getLastMiruroStreamError() without BigBuckBunny fallback
+    @Test
+    fun animeRepository_emptyTracks_recordsParseErrorWithoutBigBuckBunny() = runTest {
+        val emptyTransport = object : MiruroHttpTransport {
+            override val transportName: String = "FakeGecko"
+            override val verificationState = MutableStateFlow(MiruroVerificationState.VERIFIED)
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Long): MiruroHttpResponse {
+                return MiruroHttpResponse(
+                    httpCode = 200,
+                    finalUrl = url,
+                    contentType = "text/html",
+                    headers = emptyMap(),
+                    body = "<html><title>Watch</title><body>no tracks payload here</body></html>"
+                )
+            }
+        }
+        val provider = MiruroProvider(
+            baseUrl = "https://miruro.cx",
+            transportProvider = { emptyTransport }
+        )
+        val repo = AnimeRepository(miruroProvider = provider)
+        val ep = EpisodeItem(
+            id = "miruro:naruto:ep:3",
+            number = "3",
+            title = "Episode 3",
+            animeId = "20:naruto:20",
+            source = AnimeSource.MIRURO
+        )
+
+        val resolved = repo.resolveStream(ep, allowFallback = true)
+        assertNull(resolved)
+        val lastError = repo.getLastMiruroStreamError()
+        assertNotNull(lastError)
+        assertEquals(MiruroFailureKind.PARSE_ERROR, lastError!!.kind)
+        assertTrue(lastError.message.contains("htmlLen="))
+        assertTrue(lastError.message.contains("hasTracks=false"))
+        assertTrue(lastError.message.contains("hasStreams=false"))
+        assertTrue(lastError.message.contains("FakeGecko"))
+    }
+
+    // 22. HTTP 403/404 and non-M3U8 playlist responses preserve concrete failure diagnostics without leaking secrets
+    @Test
+    fun resolveStream_httpErrorsAndNonM3u_populateDiagnosticErrorWithoutLeakingSecrets() = runTest {
+        val watchHtml = """
+            <script>
+            var data = {
+                tracks:[{
+                    track:"sub",
+                    providers:[{
+                        provider:"alpha",
+                        subtitles:[],
+                        servers:[{
+                            server:"primary",
+                            Referer:"https://miruro.cx/watch/naruto/x?ep=4",
+                            Origin:"https://miruro.cx",
+                            streams:[{
+                                url:"https://miruro.cx/m3u8/ep4.m3u8?token=SUPER_SECRET_TOKEN&sig=SIG_SECRET",
+                                format:"hls",
+                                quality:"1080p"
+                            }]
+                        }]
+                    }]
+                }]
+            };
+            </script>
+        """.trimIndent()
+        val fakeTransport = object : MiruroHttpTransport {
+            override val transportName: String = "FakeGecko"
+            override val verificationState = MutableStateFlow(MiruroVerificationState.VERIFIED)
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Long): MiruroHttpResponse {
+                return MiruroHttpResponse(
+                    httpCode = 200,
+                    finalUrl = url,
+                    contentType = "text/html",
+                    headers = emptyMap(),
+                    body = watchHtml
+                )
+            }
+        }
+        val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 1819))
+        val provider = MiruroProvider(
+            baseUrl = "https://miruro.cx",
+            transportProvider = { fakeTransport },
+            scopedMediaFetcherProvider = { null }
+        )
+
+        fun clientReturning(code: Int, contentType: String, body: String): OkHttpClient =
+            OkHttpClient.Builder()
+                .proxy(socksProxy)
+                .addInterceptor { chain ->
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(code)
+                        .message("Status $code")
+                        .header("Content-Type", contentType)
+                        .body(body.toResponseBody(contentType.toMediaType()))
+                        .build()
+                }
+                .build()
+
+        // HTTP 403 (non-Cloudflare plain forbidden)
+        val res403 = provider.resolveStream(
+            episodeId = "miruro:naruto:ep:4",
+            mode = "sub",
+            requestedAudioVariantId = null,
+            streamClient = clientReturning(403, "text/plain", "Forbidden token=BODY_SECRET")
+        )
+        assertNull(res403)
+        val err403 = provider.lastStreamResolutionError
+        assertNotNull(err403)
+        assertEquals(MiruroFailureKind.HTTP_ERROR, err403!!.kind)
+        assertEquals(403, err403.httpCode)
+        assertTrue(err403.message.contains("403"))
+        assertTrue(err403.message.contains("SOCKS:1819"))
+        assertTrue(err403.message.contains("miruro.cx"))
+        assertTrue(err403.message.contains("hasOkHttpCookies=false"))
+        assertFalse(err403.message.contains("SUPER_SECRET_TOKEN"))
+        assertFalse(err403.message.contains("SIG_SECRET"))
+        assertFalse(err403.message.contains("BODY_SECRET"))
+
+        // HTTP 404
+        val res404 = provider.resolveStream(
+            episodeId = "miruro:naruto:ep:4",
+            mode = "sub",
+            requestedAudioVariantId = null,
+            streamClient = clientReturning(404, "text/plain", "Not Found")
+        )
+        assertNull(res404)
+        val err404 = provider.lastStreamResolutionError
+        assertNotNull(err404)
+        assertEquals(MiruroFailureKind.HTTP_ERROR, err404!!.kind)
+        assertEquals(404, err404.httpCode)
+        assertTrue(err404.message.contains("404"))
+        assertTrue(err404.message.contains("SOCKS:1819"))
+
+        // HTTP 200 non-M3U8 body
+        val resNonM3u = provider.resolveStream(
+            episodeId = "miruro:naruto:ep:4",
+            mode = "sub",
+            requestedAudioVariantId = null,
+            streamClient = clientReturning(200, "text/plain", "unexpected plain payload")
+        )
+        assertNull(resNonM3u)
+        val errNonM3u = provider.lastStreamResolutionError
+        assertNotNull(errNonM3u)
+        assertEquals(MiruroFailureKind.UNEXPECTED_FORMAT, errNonM3u!!.kind)
+        assertTrue(errNonM3u.message.contains("SOCKS:1819"))
+        assertTrue(errNonM3u.message.contains("bodyLen=24"))
+    }
+
+    // 23. resolveStream routes playlist fetch through supplied SOCKS5 client when scoped fetcher is null
+    @Test
+    fun resolveStream_usesSuppliedSocksProxyClientWhenScopedFetcherIsNull() = runTest {
+        val watchHtml = """
+            <script>
+            var data = {
+                tracks:[{
+                    track:"sub",
+                    providers:[{
+                        provider:"alpha",
+                        subtitles:[],
+                        servers:[{
+                            server:"primary",
+                            Referer:"https://miruro.cx/watch/naruto/x?ep=5",
+                            Origin:"https://miruro.cx",
+                            streams:[{
+                                url:"https://miruro.cx/m3u8/master.m3u8",
+                                format:"hls",
+                                quality:"1080p"
+                            }]
+                        }]
+                    }]
+                }]
+            };
+            </script>
+        """.trimIndent()
+        val fakeTransport = object : MiruroHttpTransport {
+            override val transportName: String = "FakeGecko"
+            override val verificationState = MutableStateFlow(MiruroVerificationState.VERIFIED)
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Long): MiruroHttpResponse {
+                return MiruroHttpResponse(
+                    httpCode = 200,
+                    finalUrl = url,
+                    contentType = "text/html",
+                    headers = emptyMap(),
+                    body = watchHtml
+                )
+            }
+        }
+        val defaultHttpClient = OkHttpClient.Builder()
+            .addInterceptor { throw IOException("Default client must not bypass supplied SOCKS5 client") }
+            .build()
+        val socksClientCalls = AtomicInteger(0)
+        val socksClient = OkHttpClient.Builder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 1819)))
+            .addInterceptor { chain ->
+                socksClientCalls.incrementAndGet()
+                val m3u = """
+                    #EXTM3U
+                    #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+                    https://cdn.example.net/v/1080p.m3u8
+                """.trimIndent()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/vnd.apple.mpegurl")
+                    .body(m3u.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val provider = MiruroProvider(
+            baseUrl = "https://miruro.cx",
+            client = defaultHttpClient,
+            transportProvider = { fakeTransport },
+            scopedMediaFetcherProvider = { null }
+        )
+        val stream = provider.resolveStream(
+            episodeId = "miruro:naruto:ep:5",
+            mode = "sub",
+            requestedAudioVariantId = null,
+            streamClient = socksClient
+        )
+
+        assertNotNull(stream)
+        assertEquals(1, socksClientCalls.get())
+        assertEquals("https://cdn.example.net/v/1080p.m3u8", stream!!.url)
+        assertEquals("1080p", stream.quality)
     }
 }

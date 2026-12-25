@@ -140,15 +140,21 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.ui.PlayerView
+import com.example.data.anicli.MiruroDiagnosticsSanitizer
 import com.example.data.models.AudioVariantOption
 import com.example.data.models.PlaybackStream
 import com.example.download.model.QualityOption
 import com.example.network.AniCoreNetworkManager
 import com.example.network.NetworkRouteType
+import java.io.IOException
 import kotlin.math.abs
 import kotlinx.coroutines.delay
 
@@ -178,6 +184,40 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is ContextWrapper -> baseContext?.findActivity()
     else -> null
 }
+
+private data class Media3PlayerRequest(
+    val stream: PlaybackStream,
+    val title: String,
+    val subtitle: String,
+    val animeId: String,
+    val episodeNumber: String,
+    val initialPositionMs: Long,
+    val onlineStream: PlaybackStream?,
+    val onlineQualities: List<QualityOption>,
+    val availableAudioVariants: List<AudioVariantOption>,
+    val selectedAudioVariant: AudioVariantOption?,
+    val onResolveAudioVariantStream: (suspend (AudioVariantOption) -> PlaybackStream?)?,
+    val onAudioVariantSelected: ((AudioVariantOption, Long) -> Unit)?,
+    val onPlaybackProgress: ((positionMs: Long, durationMs: Long) -> Unit)?,
+    val onPlaybackCompleted: ((positionMs: Long, durationMs: Long) -> Unit)?,
+    val initialQualityLabel: String?,
+    val initialSubtitleLabel: String?,
+    val initialSubtitleDelayMs: Long,
+    val onPreferencesChanged: ((qualityLabel: String, subtitleLabel: String, subtitleDelayMs: Long) -> Unit)?,
+    val hasEpisodeNavigation: Boolean,
+    val previousEpisodeLabel: String?,
+    val onPreviousEpisode: (() -> Unit)?,
+    val nextEpisodeLabel: String?,
+    val onNextEpisode: (() -> Unit)?,
+    val isEpisodeTransitioning: Boolean,
+    val episodeTransitionError: String?,
+    val onDismissEpisodeTransitionError: (() -> Unit)?,
+    val animeTitle: String,
+    val offlineLocalFilePath: String,
+    val isExplicitOfflineLaunch: Boolean,
+    val exoPlayerOverride: ExoPlayer?,
+    val onBack: () -> Unit
+)
 
 @OptIn(UnstableApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -216,6 +256,55 @@ fun Media3PlayerView(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val request = Media3PlayerRequest(
+        stream = stream,
+        title = title,
+        subtitle = subtitle,
+        animeId = animeId,
+        episodeNumber = episodeNumber,
+        initialPositionMs = initialPositionMs,
+        onlineStream = onlineStream,
+        onlineQualities = onlineQualities,
+        availableAudioVariants = availableAudioVariants,
+        selectedAudioVariant = selectedAudioVariant,
+        onResolveAudioVariantStream = onResolveAudioVariantStream,
+        onAudioVariantSelected = onAudioVariantSelected,
+        onPlaybackProgress = onPlaybackProgress,
+        onPlaybackCompleted = onPlaybackCompleted,
+        initialQualityLabel = initialQualityLabel,
+        initialSubtitleLabel = initialSubtitleLabel,
+        initialSubtitleDelayMs = initialSubtitleDelayMs,
+        onPreferencesChanged = onPreferencesChanged,
+        hasEpisodeNavigation = hasEpisodeNavigation,
+        previousEpisodeLabel = previousEpisodeLabel,
+        onPreviousEpisode = onPreviousEpisode,
+        nextEpisodeLabel = nextEpisodeLabel,
+        onNextEpisode = onNextEpisode,
+        isEpisodeTransitioning = isEpisodeTransitioning,
+        episodeTransitionError = episodeTransitionError,
+        onDismissEpisodeTransitionError = onDismissEpisodeTransitionError,
+        animeTitle = animeTitle,
+        offlineLocalFilePath = offlineLocalFilePath,
+        isExplicitOfflineLaunch = isExplicitOfflineLaunch,
+        exoPlayerOverride = exoPlayerOverride,
+        onBack = onBack
+    )
+    Media3PlayerViewContent(request = request, modifier = modifier)
+}
+
+@OptIn(UnstableApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun Media3PlayerViewContent(
+    request: Media3PlayerRequest,
+    modifier: Modifier = Modifier
+) {
+    val stream = request.stream
+    val title = request.title
+    val subtitle = request.subtitle
+    val onlineStream = request.onlineStream
+    val offlineLocalFilePath = request.offlineLocalFilePath
+    val isExplicitOfflineLaunch = request.isExplicitOfflineLaunch
+
     val context = LocalContext.current
     val view = LocalView.current
     val activity = LocalActivity.current
@@ -225,8 +314,8 @@ fun Media3PlayerView(
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val density = LocalDensity.current
 
-    val effectiveAnimeId = animeId.ifBlank { title.hashCode().toString() }
-    val effectiveEpisodeNumber = episodeNumber.ifBlank { subtitle.hashCode().toString() }
+    val effectiveAnimeId = request.animeId.ifBlank { title.hashCode().toString() }
+    val effectiveEpisodeNumber = request.episodeNumber.ifBlank { subtitle.hashCode().toString() }
 
     val downloadManager = remember { com.example.download.DownloadManager.getInstance(context) }
     val translationEngine = remember { TranslationEngine(context) }
@@ -241,15 +330,15 @@ fun Media3PlayerView(
     val offlineAudioVariantIds = remember(offlineAudioVariants) {
         offlineAudioVariants.map { it.id.lowercase() }.toSet()
     }
-    val mergedInitialAudioVariants = remember(availableAudioVariants, offlineAudioVariants) {
-        (availableAudioVariants + offlineAudioVariants).distinctBy { it.id.lowercase() }
+    val mergedInitialAudioVariants = remember(request.availableAudioVariants, offlineAudioVariants) {
+        (request.availableAudioVariants + offlineAudioVariants).distinctBy { it.id.lowercase() }
     }
     var activeAvailableAudioVariants by remember(effectiveAnimeId, effectiveEpisodeNumber, mergedInitialAudioVariants) {
         mutableStateOf(mergedInitialAudioVariants)
     }
     val hasSeparateAudioTracks = activeOnlineStream.hasSeparateAudioTracks || stream.hasSeparateAudioTracks
     var currentAudioVariant by remember(effectiveAnimeId, effectiveEpisodeNumber, offlineLocalFilePath) {
-        mutableStateOf(selectedAudioVariant)
+        mutableStateOf(request.selectedAudioVariant)
     }
     var showAudioDialog by remember { mutableStateOf(false) }
     var isSwitchingDub by remember { mutableStateOf(false) }
@@ -261,7 +350,7 @@ fun Media3PlayerView(
         mutableStateOf(translationEngine.cache.getCachedTracksForEpisode(effectiveAnimeId, effectiveEpisodeNumber))
     }
     var discoveredOnlineQualities by remember(effectiveAnimeId, effectiveEpisodeNumber) {
-        mutableStateOf(onlineQualities)
+        mutableStateOf(request.onlineQualities)
     }
     var discoveredVideoHeights by remember(effectiveAnimeId, effectiveEpisodeNumber) {
         mutableStateOf<Set<Int>>(emptySet())
@@ -272,15 +361,44 @@ fun Media3PlayerView(
     var pendingSubtitleSelection by remember(effectiveAnimeId, effectiveEpisodeNumber) {
         mutableStateOf<Pair<String, String>?>(null)
     }
+    var cachedPlaybackSubtitles by remember(effectiveAnimeId, effectiveEpisodeNumber) {
+        mutableStateOf<Map<String, SubtitleLoadSupport.CachedSubtitleResult>>(emptyMap())
+    }
+    val attemptedSubtitleRecoveries = remember(effectiveAnimeId, effectiveEpisodeNumber) {
+        mutableSetOf<String>()
+    }
+    var subtitleRecoveryTrigger by remember(effectiveAnimeId, effectiveEpisodeNumber) {
+        mutableStateOf<Pair<String, String>?>(null)
+    }
 
-    val effectiveAnimeTitle = animeTitle.ifBlank { title }
+    fun buildSubtitleConfig(
+        rawUrl: String,
+        language: String,
+        label: String,
+        isSelected: Boolean,
+        id: String? = null
+    ): MediaItem.SubtitleConfiguration? {
+        val normalized = SubtitleLoadSupport.normalizeSubtitleUrl(rawUrl) ?: return null
+        val cached = cachedPlaybackSubtitles[normalized]
+        return SubtitleLoadSupport.buildMedia3SubtitleConfiguration(
+            rawUrl = cached?.fileUri ?: normalized,
+            language = language,
+            label = label,
+            isSelected = isSelected,
+            id = id,
+            mimeTypeOverride = cached?.mimeType
+        )
+    }
+
+    val effectiveAnimeTitle = request.animeTitle.ifBlank { title }
     val initialSession = remember(effectiveAnimeId, effectiveEpisodeNumber, offlineLocalFilePath, isExplicitOfflineLaunch) {
         val combinedOnlineSubs = ((onlineStream?.subtitles ?: emptyList()) + stream.subtitles).distinctBy { it.label }
         val candidateSubs = (cachedAiSubtitles + combinedOnlineSubs).distinctBy { it.label }
+        val initSubLabel = request.initialSubtitleLabel
         val requestedSubForInit = when {
-            initialSubtitleLabel == null -> null
-            initialSubtitleLabel.equals("Off", ignoreCase = true) -> "Off"
-            else -> candidateSubs.firstOrNull { it.label.equals(initialSubtitleLabel, ignoreCase = true) }?.label
+            initSubLabel == null -> null
+            initSubLabel.equals("Off", ignoreCase = true) -> "Off"
+            else -> candidateSubs.firstOrNull { it.label.equals(initSubLabel, ignoreCase = true) }?.label
         }
         val rawOnlineUrl = onlineStream?.url?.takeIf { it.startsWith("http") }
             ?: stream.url.takeIf { it.startsWith("http") }
@@ -294,9 +412,9 @@ fun Media3PlayerView(
             onlineSubtitles = combinedOnlineSubs,
             cachedAiSubtitles = cachedAiSubtitles,
             onlineQualities = discoveredOnlineQualities,
-            requestedQuality = initialQualityLabel,
+            requestedQuality = request.initialQualityLabel,
             requestedSubtitleLabel = requestedSubForInit,
-            selectedAudioVariant = selectedAudioVariant,
+            selectedAudioVariant = request.selectedAudioVariant,
             hasSeparateAudioTracks = hasSeparateAudioTracks,
             animeTitle = effectiveAnimeTitle,
             preferredLocalFilePath = offlineLocalFilePath.ifBlank { null },
@@ -348,7 +466,7 @@ fun Media3PlayerView(
         mutableFloatStateOf(subtitleAppearance.verticalPositionFraction)
     }
     var subtitleDelayMs by remember(effectiveAnimeId, effectiveEpisodeNumber) {
-        mutableLongStateOf(initialSubtitleDelayMs)
+        mutableLongStateOf(request.initialSubtitleDelayMs)
     }
     val cueHistory = remember(effectiveAnimeId, effectiveEpisodeNumber) {
         java.util.concurrent.ConcurrentSkipListMap<Long, List<androidx.media3.common.text.Cue>>()
@@ -396,15 +514,15 @@ fun Media3PlayerView(
         }
     }
 
-    val latestOnNextEpisode by rememberUpdatedState(onNextEpisode)
-    val latestOnPreviousEpisode by rememberUpdatedState(onPreviousEpisode)
-    val latestNextEpisodeLabel by rememberUpdatedState(nextEpisodeLabel)
-    val latestPreviousEpisodeLabel by rememberUpdatedState(previousEpisodeLabel)
-    val latestIsEpisodeTransitioning by rememberUpdatedState(isEpisodeTransitioning)
+    val latestOnNextEpisode by rememberUpdatedState(request.onNextEpisode)
+    val latestOnPreviousEpisode by rememberUpdatedState(request.onPreviousEpisode)
+    val latestNextEpisodeLabel by rememberUpdatedState(request.nextEpisodeLabel)
+    val latestPreviousEpisodeLabel by rememberUpdatedState(request.previousEpisodeLabel)
+    val latestIsEpisodeTransitioning by rememberUpdatedState(request.isEpisodeTransitioning)
     val latestAutoNextEnabled by rememberUpdatedState(autoNextEnabled)
-    val latestOnPreferencesChanged by rememberUpdatedState(onPreferencesChanged)
-    val latestOnPlaybackProgress by rememberUpdatedState(onPlaybackProgress)
-    val latestOnPlaybackCompleted by rememberUpdatedState(onPlaybackCompleted)
+    val latestOnPreferencesChanged by rememberUpdatedState(request.onPreferencesChanged)
+    val latestOnPlaybackProgress by rememberUpdatedState(request.onPlaybackProgress)
+    val latestOnPlaybackCompleted by rememberUpdatedState(request.onPlaybackCompleted)
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
@@ -694,9 +812,9 @@ fun Media3PlayerView(
     }
 
     // Initialize ExoPlayer with custom HTTP headers for HLS (Referer / User-Agent) & Subtitles
-    val ownsExoPlayer = exoPlayerOverride == null
-    val exoPlayer = remember(effectiveAnimeId, effectiveEpisodeNumber, offlineLocalFilePath, isExplicitOfflineLaunch, exoPlayerOverride) {
-        (exoPlayerOverride ?: run {
+    val ownsExoPlayer = request.exoPlayerOverride == null
+    val exoPlayer = remember(effectiveAnimeId, effectiveEpisodeNumber, offlineLocalFilePath, isExplicitOfflineLaunch, request.exoPlayerOverride) {
+        (request.exoPlayerOverride ?: run {
             val netManager = AniCoreNetworkManager.getInstance(context)
             val geckoManager = runCatching {
                 com.example.data.anicli.MiruroGeckoManager.getInstance(context)
@@ -709,9 +827,10 @@ fun Media3PlayerView(
                 val outgoing = if (isMiruroMedia) {
                     val hdrMap = LinkedHashMap<String, String>()
                     request.headers.forEach { (k, v) -> hdrMap[k] = v }
-                    val sanitized = com.example.data.anicli.MiruroHeaderPolicy.sanitizeHeadersForDestination(
+                    val sanitized = SubtitleLoadSupport.buildMiruroEffectiveHeaders(
                         targetUrl = request.url.toString(),
-                        headers = hdrMap
+                        headers = hdrMap,
+                        fallbackUserAgent = geckoManager?.getResolvedUserAgent()
                     )
                     val rb = request.newBuilder()
                     request.headers.names().forEach { name -> rb.removeHeader(name) }
@@ -725,7 +844,9 @@ fun Media3PlayerView(
                     .newCall(outgoing)
             }
 
-            val mergedHeaders = initialSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers
+            val mergedHeaders = SubtitleLoadSupport.deduplicateHeadersCaseInsensitive(
+                initialSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers
+            )
             val resolvedUa = com.example.data.anicli.MiruroHeaderPolicy.findHeaderIgnoreCase(mergedHeaders, "User-Agent")
                 ?: (if (isMiruroMedia) geckoManager?.getResolvedUserAgent() else null)
                 ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -783,22 +904,24 @@ fun Media3PlayerView(
             trackSelectionParameters = paramsBuilder.build()
 
             if (ownsExoPlayer) {
-                val subtitleConfigs = activeSubtitleTracks.map { sub ->
-                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                        .setMimeType(resolveSubtitleMimeType(sub.url))
-                        .setLanguage(sub.language)
-                        .setLabel(sub.label)
-                        .setSelectionFlags(
-                            if (selectedSub != null && sub.label == selectedSub.label) {
-                                C.SELECTION_FLAG_DEFAULT
-                            } else if (selectedSub == null && sub.isDefault) {
-                                C.SELECTION_FLAG_DEFAULT
-                            } else {
-                                0
-                            }
-                        )
-                        .build()
+                val subtitleConfigs = activeSubtitleTracks.mapNotNull { sub ->
+                    val isSubSelected = when {
+                        initialSession.selectedSubtitleLabel.equals("Off", ignoreCase = true) -> false
+                        selectedSub != null -> sub.label == selectedSub.label
+                        else -> sub.isDefault
+                    }
+                    buildSubtitleConfig(
+                        rawUrl = sub.url,
+                        language = sub.language,
+                        label = sub.label,
+                        isSelected = isSubSelected
+                    )
                 }
+                Log.d(
+                    "Media3PlayerView",
+                    "[Subtitle] init configs=${subtitleConfigs.size}/${activeSubtitleTracks.size} " +
+                        "selected=${initialSession.selectedSubtitleLabel}"
+                )
 
                 val targetUri = if (isExplicitOfflineLaunch) {
                     initialSession.activeVideoUrl
@@ -812,8 +935,8 @@ fun Media3PlayerView(
                         .build()
 
                     setMediaItem(mediaItem)
-                    if (initialPositionMs > 0L) {
-                        seekTo(initialPositionMs)
+                    if (request.initialPositionMs > 0L) {
+                        seekTo(request.initialPositionMs)
                     }
                     prepare()
                     playWhenReady = true
@@ -911,26 +1034,36 @@ fun Media3PlayerView(
         if (textGroups.isEmpty()) return false
 
         var matchedOverride: TrackSelectionOverride? = null
-        for (group in textGroups) {
-            for (i in 0 until group.length) {
-                val fmt = group.getTrackFormat(i)
-                if (fmt.label?.equals(targetLabel, ignoreCase = true) == true) {
-                    matchedOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
-                    break
-                }
-            }
-            if (matchedOverride != null) break
-        }
-        if (matchedOverride == null && targetLanguage.isNotBlank()) {
-            val targetIso = normalizeIsoLanguage(targetLanguage)
+        // Pass 1: exact label match (prefer supported tracks)
+        for (requireSupported in listOf(true, false)) {
             for (group in textGroups) {
                 for (i in 0 until group.length) {
+                    if (requireSupported && !group.isTrackSupported(i)) continue
                     val fmt = group.getTrackFormat(i)
-                    val fmtIso = normalizeIsoLanguage(fmt.language.orEmpty())
-                    if (fmtIso.isNotBlank() && fmtIso == targetIso) {
+                    if (fmt.label?.equals(targetLabel, ignoreCase = true) == true) {
                         matchedOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
                         break
                     }
+                }
+                if (matchedOverride != null) break
+            }
+            if (matchedOverride != null) break
+        }
+        // Pass 2: ISO language match (prefer supported tracks)
+        if (matchedOverride == null && targetLanguage.isNotBlank()) {
+            val targetIso = normalizeIsoLanguage(targetLanguage)
+            for (requireSupported in listOf(true, false)) {
+                for (group in textGroups) {
+                    for (i in 0 until group.length) {
+                        if (requireSupported && !group.isTrackSupported(i)) continue
+                        val fmt = group.getTrackFormat(i)
+                        val fmtIso = normalizeIsoLanguage(fmt.language.orEmpty())
+                        if (fmtIso.isNotBlank() && fmtIso == targetIso) {
+                            matchedOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                            break
+                        }
+                    }
+                    if (matchedOverride != null) break
                 }
                 if (matchedOverride != null) break
             }
@@ -958,7 +1091,7 @@ fun Media3PlayerView(
 
         val resumePos = exoPlayer.currentPosition
             .coerceAtLeast(currentPosition)
-            .coerceAtLeast(if (currentPosition == 0L) initialPositionMs else 0L)
+            .coerceAtLeast(if (currentPosition == 0L) request.initialPositionMs else 0L)
         val wasPlaying = isPlaying
         val preservedSubtitleLabel = currentSubtitleLabel
         val preservedSubtitleLang = activeSubtitleTracks
@@ -979,7 +1112,7 @@ fun Media3PlayerView(
         if (inPlaceAudioMatch != null) {
             currentAudioVariant = variant
             applyAudioVariantToPlayer(exoPlayer, variant)
-            onAudioVariantSelected?.invoke(variant, resumePos)
+            request.onAudioVariantSelected?.invoke(variant, resumePos)
             return
         }
 
@@ -987,10 +1120,11 @@ fun Media3PlayerView(
         val requestGen = ++dubSwitchGeneration
 
         dubSwitchJob = coroutineScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
-            if (onResolveAudioVariantStream != null) {
+            val resolver = request.onResolveAudioVariantStream
+            if (resolver != null) {
                 isSwitchingDub = true
                 try {
-                    val resolved = onResolveAudioVariantStream.invoke(variant)
+                    val resolved = resolver.invoke(variant)
                     if (requestGen != dubSwitchGeneration) return@launch
 
                     val resolvedAudio = resolved?.selectedAudioVariant
@@ -1019,7 +1153,7 @@ fun Media3PlayerView(
                     if (resolved.availableAudioVariants.isNotEmpty()) {
                         activeAvailableAudioVariants = resolved.availableAudioVariants
                     }
-                    onAudioVariantSelected?.invoke(activeVariant, resumePos)
+                    request.onAudioVariantSelected?.invoke(activeVariant, resumePos)
 
                     if (resolved.url.startsWith("http", ignoreCase = true)) {
                         val inspected = downloadManager.inspectAvailableQualities(
@@ -1044,7 +1178,7 @@ fun Media3PlayerView(
                 }
             } else {
                 currentAudioVariant = variant
-                onAudioVariantSelected?.invoke(variant, resumePos)
+                request.onAudioVariantSelected?.invoke(variant, resumePos)
             }
 
             if (requestGen != dubSwitchGeneration) return@launch
@@ -1064,13 +1198,13 @@ fun Media3PlayerView(
             }
 
             if (targetVideoUrl.isNotBlank()) {
-                val subConfigs = updated.availableSubtitles.map { sub ->
-                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                        .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
-                        .setLanguage(sub.language)
-                        .setLabel(sub.label)
-                        .setSelectionFlags(if (sub.label == updated.selectedSubtitleLabel) C.SELECTION_FLAG_DEFAULT else 0)
-                        .build()
+                val subConfigs = updated.availableSubtitles.mapNotNull { sub ->
+                    buildSubtitleConfig(
+                        rawUrl = sub.resolvedUrl,
+                        language = sub.language,
+                        label = sub.label,
+                        isSelected = sub.label == updated.selectedSubtitleLabel
+                    )
                 }
                 pendingSubtitleSelection = if (updated.selectedSubtitleLabel.equals("Off", ignoreCase = true)) {
                     null
@@ -1196,12 +1330,12 @@ fun Media3PlayerView(
 
                         val newConfigs = validTracks.mapNotNull { sub ->
                             try {
-                                MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                                    .setMimeType(resolveSubtitleMimeType(sub.url))
-                                    .setLanguage(sub.language)
-                                    .setLabel(sub.label)
-                                    .setSelectionFlags(if (sub.label == newTrack.label) C.SELECTION_FLAG_DEFAULT else 0)
-                                    .build()
+                                buildSubtitleConfig(
+                                    rawUrl = sub.url,
+                                    language = sub.language,
+                                    label = sub.label,
+                                    isSelected = sub.label == newTrack.label
+                                )
                             } catch (e: Exception) {
                                 Log.w("Media3PlayerView", "Skipping subtitle config for ${sub.label}: ${e.message}")
                                 null
@@ -1287,7 +1421,7 @@ fun Media3PlayerView(
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         // Guard against overwriting an existing saved resume position with 0ms before initial seek applies
-        if (pos == 0L && initialPositionMs > 0L && !wasPlayingBeforeEnded) return
+        if (pos == 0L && request.initialPositionMs > 0L && !wasPlayingBeforeEnded) return
         if (pos > 0L || dur > 0L) {
             lastSavedPos = pos
             lastSaveTime = System.currentTimeMillis()
@@ -1305,7 +1439,7 @@ fun Media3PlayerView(
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        onBack()
+        request.onBack()
     }
 
     BackHandler {
@@ -1478,13 +1612,167 @@ fun Media3PlayerView(
         }
         exoPlayer.addListener(listener)
 
+        val analyticsListener = object : AnalyticsListener {
+            override fun onTracksChanged(
+                eventTime: AnalyticsListener.EventTime,
+                tracks: Tracks
+            ) {
+                val textSummary = buildList {
+                    for (group in tracks.groups) {
+                        if (group.type == C.TRACK_TYPE_TEXT) {
+                            for (i in 0 until group.length) {
+                                val fmt = group.getTrackFormat(i)
+                                add(
+                                    "${fmt.label ?: fmt.language ?: "und"}" +
+                                        "(mime=${fmt.sampleMimeType ?: fmt.containerMimeType ?: "?"}," +
+                                        "sup=${group.isTrackSupported(i)},sel=${group.isTrackSelected(i)})"
+                                )
+                            }
+                        }
+                    }
+                }
+                if (textSummary.isNotEmpty() || activeSubtitleTracks.isNotEmpty()) {
+                    Log.d(
+                        "Media3PlayerView",
+                        "[Subtitle] tracksChanged count=${textSummary.size} selectedUi=$currentSubtitleLabel " +
+                            "tracks=[${textSummary.joinToString(", ")}]"
+                    )
+                }
+            }
+
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                error: IOException,
+                wasCanceled: Boolean
+            ) {
+                val failedUri = loadEventInfo.uri.toString()
+                val normalizedFailed = SubtitleLoadSupport.normalizeSubtitleUrl(failedUri)
+                val matchesSubtitleTrack = mediaLoadData.trackType == C.TRACK_TYPE_TEXT ||
+                    (normalizedFailed != null && activeSubtitleTracks.any {
+                        SubtitleLoadSupport.normalizeSubtitleUrl(it.url) == normalizedFailed
+                    })
+                if (!matchesSubtitleTrack) return
+
+                val httpStatus = (error as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                Log.w(
+                    "Media3PlayerView",
+                    "[Subtitle] loadError uri=${MiruroDiagnosticsSanitizer.sanitizeUrl(failedUri)} " +
+                        "trackType=${mediaLoadData.trackType} httpStatus=$httpStatus canceled=$wasCanceled " +
+                        "error=${error.javaClass.simpleName}: ${MiruroDiagnosticsSanitizer.sanitizeText(error.message.orEmpty())}"
+                )
+                if (normalizedFailed != null &&
+                    SubtitleLoadSupport.isRemoteHttpUrl(normalizedFailed) &&
+                    !cachedPlaybackSubtitles.containsKey(normalizedFailed) &&
+                    attemptedSubtitleRecoveries.add(normalizedFailed)
+                ) {
+                    subtitleRecoveryTrigger = normalizedFailed to "load_error_${httpStatus ?: error.javaClass.simpleName}"
+                }
+            }
+        }
+        exoPlayer.addAnalyticsListener(analyticsListener)
+
         onDispose {
             flushProgress()
+            exoPlayer.removeAnalyticsListener(analyticsListener)
             exoPlayer.removeListener(listener)
             if (ownsExoPlayer) {
                 exoPlayer.release()
             }
         }
+    }
+
+    fun applyCachedSubtitleToPlayerIfActive(targetNormalizedUrl: String, cached: SubtitleLoadSupport.CachedSubtitleResult) {
+        if (!ownsExoPlayer) return
+        if (currentSubtitleLabel.equals("Off", ignoreCase = true)) return
+        val selectedTrack = activeSubtitleTracks.firstOrNull {
+            it.label.equals(currentSubtitleLabel, ignoreCase = true)
+        } ?: return
+        val selectedUrlNorm = SubtitleLoadSupport.normalizeSubtitleUrl(selectedTrack.url)
+        val shouldReload = selectedUrlNorm == targetNormalizedUrl
+        if (!shouldReload) return
+        val targetVideoUrl = activeVideoUri.ifBlank { currentSession.activeVideoUrl }
+        if (targetVideoUrl.isBlank()) return
+
+        val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = exoPlayer.playWhenReady
+        val subConfigs = activeSubtitleTracks.mapNotNull { sub ->
+            val subNorm = SubtitleLoadSupport.normalizeSubtitleUrl(sub.url)
+            val override = if (subNorm == targetNormalizedUrl) cached else cachedPlaybackSubtitles[subNorm]
+            SubtitleLoadSupport.buildMedia3SubtitleConfiguration(
+                rawUrl = override?.fileUri ?: sub.url,
+                language = sub.language,
+                label = sub.label,
+                isSelected = sub.label.equals(currentSubtitleLabel, ignoreCase = true),
+                mimeTypeOverride = override?.mimeType
+            )
+        }
+        pendingSubtitleSelection = selectedTrack.label to selectedTrack.language
+        val newMediaItem = MediaItem.Builder()
+            .setUri(Uri.parse(targetVideoUrl))
+            .setSubtitleConfigurations(subConfigs)
+            .build()
+        exoPlayer.setMediaItem(newMediaItem, currentPos)
+        exoPlayer.prepare()
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setPreferredTextLanguage(selectedTrack.language)
+            .build()
+        applyAudioVariantToPlayer(exoPlayer, currentAudioVariant)
+        exoPlayer.playWhenReady = wasPlaying
+        Log.i(
+            "Media3PlayerView",
+            "[Subtitle] attached verified local subtitle label=${selectedTrack.label} mime=${cached.mimeType} bytes=${cached.sizeBytes}"
+        )
+    }
+
+    // Reactive fallback: recover any remote subtitle that Media3 failed to load/parse
+    LaunchedEffect(subtitleRecoveryTrigger, effectiveAnimeId, effectiveEpisodeNumber) {
+        val (failedUrl, reason) = subtitleRecoveryTrigger ?: return@LaunchedEffect
+        subtitleRecoveryTrigger = null
+        if (!ownsExoPlayer || currentSubtitleLabel.equals("Off", ignoreCase = true)) return@LaunchedEffect
+        if (cachedPlaybackSubtitles.containsKey(failedUrl)) return@LaunchedEffect
+        val reqHeaders = SubtitleLoadSupport.deduplicateHeadersCaseInsensitive(
+            currentSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers
+        )
+        Log.d(
+            "Media3PlayerView",
+            "[Subtitle] starting recovery reason=$reason url=${MiruroDiagnosticsSanitizer.sanitizeUrl(failedUrl)}"
+        )
+        val cached = SubtitleLoadSupport.fetchAndCacheSubtitleForPlayback(
+            context = context,
+            rawUrl = failedUrl,
+            headers = reqHeaders
+        ) ?: return@LaunchedEffect
+        cachedPlaybackSubtitles = cachedPlaybackSubtitles + (failedUrl to cached)
+        applyCachedSubtitleToPlayerIfActive(failedUrl, cached)
+    }
+
+    // Targeted sniff for extensionless remote subtitle URLs (where Media3 cannot infer SRT/ASS/SSA)
+    LaunchedEffect(currentSubtitleLabel, activeSubtitleTracks, effectiveAnimeId, effectiveEpisodeNumber) {
+        if (!ownsExoPlayer || currentSubtitleLabel.equals("Off", ignoreCase = true)) return@LaunchedEffect
+        val selectedTrack = activeSubtitleTracks.firstOrNull {
+            it.label.equals(currentSubtitleLabel, ignoreCase = true)
+        } ?: return@LaunchedEffect
+        val normalizedUrl = SubtitleLoadSupport.normalizeSubtitleUrl(selectedTrack.url) ?: return@LaunchedEffect
+        if (!SubtitleLoadSupport.isRemoteHttpUrl(normalizedUrl)) return@LaunchedEffect
+        if (SubtitleLoadSupport.hasExplicitSubtitleExtension(normalizedUrl)) return@LaunchedEffect
+        if (cachedPlaybackSubtitles.containsKey(normalizedUrl)) return@LaunchedEffect
+        if (!attemptedSubtitleRecoveries.add(normalizedUrl)) return@LaunchedEffect
+
+        val reqHeaders = SubtitleLoadSupport.deduplicateHeadersCaseInsensitive(
+            currentSession.onlineHeaders + (onlineStream?.headers ?: emptyMap()) + stream.headers
+        )
+        val cached = SubtitleLoadSupport.fetchAndCacheSubtitleForPlayback(
+            context = context,
+            rawUrl = normalizedUrl,
+            headers = reqHeaders
+        ) ?: return@LaunchedEffect
+        cachedPlaybackSubtitles = cachedPlaybackSubtitles + (normalizedUrl to cached)
+        applyCachedSubtitleToPlayerIfActive(normalizedUrl, cached)
     }
 
     // Periodic time progress updater with throttled persistence & buffer diagnostics
@@ -1554,7 +1842,7 @@ fun Media3PlayerView(
         playbackError,
         duration,
         isSwitchingDub,
-        isEpisodeTransitioning,
+        request.isEpisodeTransitioning,
         dubSwitchError,
         showAudioDialog,
         showQualityDialog,
@@ -1566,7 +1854,7 @@ fun Media3PlayerView(
             playbackError == null &&
             duration > 0L &&
             !isSwitchingDub &&
-            !isEpisodeTransitioning &&
+            !request.isEpisodeTransitioning &&
             dubSwitchError == null &&
             !showAudioDialog &&
             !showQualityDialog &&
@@ -1640,7 +1928,7 @@ fun Media3PlayerView(
         )
 
         // Loading Spinner
-        if ((isBuffering || isEpisodeTransitioning) && playbackError == null) {
+        if ((isBuffering || request.isEpisodeTransitioning) && playbackError == null) {
             Column(
                 modifier = Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1651,14 +1939,14 @@ fun Media3PlayerView(
                     modifier = Modifier
                         .size(56.dp)
                         .let { mod ->
-                            if (isEpisodeTransitioning) {
+                            if (request.isEpisodeTransitioning) {
                                 mod.testTag("player_episode_transition_indicator")
                             } else {
                                 mod
                             }
                         }
                 )
-                if (isEpisodeTransitioning) {
+                if (request.isEpisodeTransitioning) {
                     Surface(
                         color = Color(0xC80C0D12),
                         border = androidx.compose.foundation.BorderStroke(0.8.dp, Color(0x2EFFFFFF)),
@@ -1677,7 +1965,8 @@ fun Media3PlayerView(
         }
 
         // Episode Transition Error Banner
-        if (episodeTransitionError != null && !isEpisodeTransitioning) {
+        val transitionErrorText = request.episodeTransitionError
+        if (transitionErrorText != null && !request.isEpisodeTransitioning) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = Color(0xE62A1014),
@@ -1699,15 +1988,16 @@ fun Media3PlayerView(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = episodeTransitionError,
+                        text = transitionErrorText,
                         color = Color.White,
                         fontSize = 12.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    if (onDismissEpisodeTransitionError != null) {
-                        TextButton(onClick = onDismissEpisodeTransitionError) {
+                    val dismissTransitionError = request.onDismissEpisodeTransitionError
+                    if (dismissTransitionError != null) {
+                        TextButton(onClick = dismissTransitionError) {
                             Text("Dismiss", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
                         }
                     }
@@ -1844,13 +2134,13 @@ fun Media3PlayerView(
                                                 )
                                                 if (updated.activeVideoUrl.isBlank()) return@clickable
                                                 val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                                                val subConfigs = updated.availableSubtitles.map { sub ->
-                                                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                                                        .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
-                                                        .setLanguage(sub.language)
-                                                        .setLabel(sub.label)
-                                                        .setSelectionFlags(if (sub.label == currentSubtitleLabel) C.SELECTION_FLAG_DEFAULT else 0)
-                                                        .build()
+                                                val subConfigs = updated.availableSubtitles.mapNotNull { sub ->
+                                                    buildSubtitleConfig(
+                                                        rawUrl = sub.resolvedUrl,
+                                                        language = sub.language,
+                                                        label = sub.label,
+                                                        isSelected = sub.label == currentSubtitleLabel
+                                                    )
                                                 }
                                                 pendingSubtitleSelection = if (currentSubtitleLabel.equals("Off", ignoreCase = true)) {
                                                     null
@@ -2011,11 +2301,11 @@ fun Media3PlayerView(
                 }
 
                 // Center Action Buttons: [Previous Episode], Seek -10s, Play/Pause, Seek +10s, [Next Episode]
-                val showEpisodeNavButtons = hasEpisodeNavigation ||
-                    previousEpisodeLabel != null ||
-                    nextEpisodeLabel != null ||
-                    onPreviousEpisode != null ||
-                    onNextEpisode != null
+                val showEpisodeNavButtons = request.hasEpisodeNavigation ||
+                    request.previousEpisodeLabel != null ||
+                    request.nextEpisodeLabel != null ||
+                    request.onPreviousEpisode != null ||
+                    request.onNextEpisode != null
                 Row(
                     modifier = Modifier.align(Alignment.Center),
                     horizontalArrangement = Arrangement.spacedBy(
@@ -2024,9 +2314,9 @@ fun Media3PlayerView(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (showEpisodeNavButtons) {
-                        val canGoPrevious = onPreviousEpisode != null &&
-                            !previousEpisodeLabel.isNullOrBlank() &&
-                            !isEpisodeTransitioning
+                        val canGoPrevious = request.onPreviousEpisode != null &&
+                            !request.previousEpisodeLabel.isNullOrBlank() &&
+                            !request.isEpisodeTransitioning
                         IconButton(
                             onClick = {
                                 showAutoNextCountdown = false
@@ -2042,7 +2332,7 @@ fun Media3PlayerView(
                             Icon(
                                 imageVector = Icons.Default.SkipPrevious,
                                 contentDescription = if (canGoPrevious) {
-                                    "Previous Episode: $previousEpisodeLabel"
+                                    "Previous Episode: ${request.previousEpisodeLabel}"
                                 } else {
                                     "Previous Episode unavailable"
                                 },
@@ -2116,9 +2406,9 @@ fun Media3PlayerView(
                     }
 
                     if (showEpisodeNavButtons) {
-                        val canGoNext = onNextEpisode != null &&
-                            !nextEpisodeLabel.isNullOrBlank() &&
-                            !isEpisodeTransitioning
+                        val canGoNext = request.onNextEpisode != null &&
+                            !request.nextEpisodeLabel.isNullOrBlank() &&
+                            !request.isEpisodeTransitioning
                         IconButton(
                             onClick = {
                                 showAutoNextCountdown = false
@@ -2134,7 +2424,7 @@ fun Media3PlayerView(
                             Icon(
                                 imageVector = Icons.Default.SkipNext,
                                 contentDescription = if (canGoNext) {
-                                    "Next Episode: $nextEpisodeLabel"
+                                    "Next Episode: ${request.nextEpisodeLabel}"
                                 } else {
                                     "Next Episode unavailable"
                                 },
@@ -2298,10 +2588,10 @@ fun Media3PlayerView(
 
         // Auto-Next Episode Countdown Card (10s isolated overlay)
         AutoNextCountdownOverlay(
-            visible = showAutoNextCountdown && autoNextEnabled && !isEpisodeTransitioning,
-            nextEpisodeLabel = nextEpisodeLabel,
+            visible = showAutoNextCountdown && autoNextEnabled && !request.isEpisodeTransitioning,
+            nextEpisodeLabel = request.nextEpisodeLabel,
             initialSeconds = 10,
-            isTransitioning = isEpisodeTransitioning,
+            isTransitioning = request.isEpisodeTransitioning,
             onCancel = {
                 showAutoNextCountdown = false
                 autoNextCancelledForEpisode = true
@@ -2449,13 +2739,13 @@ fun Media3PlayerView(
                                         } else {
                                             val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
                                             pendingSubtitleSelection = track.label to track.language
-                                            val subConfigs = updated.availableSubtitles.map { sub ->
-                                                MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                                                    .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
-                                                    .setLanguage(sub.language)
-                                                    .setLabel(sub.label)
-                                                    .setSelectionFlags(if (sub.label == track.label) C.SELECTION_FLAG_DEFAULT else 0)
-                                                    .build()
+                                            val subConfigs = updated.availableSubtitles.mapNotNull { sub ->
+                                                buildSubtitleConfig(
+                                                    rawUrl = sub.resolvedUrl,
+                                                    language = sub.language,
+                                                    label = sub.label,
+                                                    isSelected = sub.label == track.label
+                                                )
                                             }
                                             val rebuiltItem = MediaItem.Builder()
                                                 .setUri(Uri.parse(activeVideoUri))
@@ -2583,13 +2873,13 @@ fun Media3PlayerView(
                                         if (switchingSource) {
                                             playbackError = null
                                             val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                                            val subConfigs = updated.availableSubtitles.map { sub ->
-                                                MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.resolvedUrl))
-                                                    .setMimeType(resolveSubtitleMimeType(sub.resolvedUrl))
-                                                    .setLanguage(sub.language)
-                                                    .setLabel(sub.label)
-                                                    .setSelectionFlags(if (sub.label == currentSubtitleLabel) C.SELECTION_FLAG_DEFAULT else 0)
-                                                    .build()
+                                            val subConfigs = updated.availableSubtitles.mapNotNull { sub ->
+                                                buildSubtitleConfig(
+                                                    rawUrl = sub.resolvedUrl,
+                                                    language = sub.language,
+                                                    label = sub.label,
+                                                    isSelected = sub.label == currentSubtitleLabel
+                                                )
                                             }
                                             pendingSubtitleSelection = if (currentSubtitleLabel.equals("Off", ignoreCase = true)) {
                                                 null
@@ -2878,25 +3168,6 @@ private fun AutoNextCountdownOverlay(
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun resolveSubtitleMimeType(url: String): String {
-    val cleanPath = runCatching { Uri.parse(url).path }
-        .getOrNull()
-        ?.takeIf { it.isNotBlank() }
-        ?: url.substringBefore('?').substringBefore('#')
-    val lower = cleanPath.lowercase()
-    return when {
-        lower.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
-        lower.endsWith(".ass") || lower.endsWith(".ssa") -> MimeTypes.TEXT_SSA
-        lower.endsWith(".ttml") || lower.endsWith(".xml") || lower.endsWith(".dfxp") -> MimeTypes.APPLICATION_TTML
-        lower.endsWith(".vtt") -> MimeTypes.TEXT_VTT
-        else -> {
-            val rawLower = url.lowercase()
-            when {
-                rawLower.contains(".srt") -> MimeTypes.APPLICATION_SUBRIP
-                rawLower.contains(".ass") || rawLower.contains(".ssa") -> MimeTypes.TEXT_SSA
-                rawLower.contains(".ttml") || rawLower.contains(".dfxp") -> MimeTypes.APPLICATION_TTML
-                else -> MimeTypes.TEXT_VTT
-            }
-        }
-    }
+    return SubtitleLoadSupport.resolveSubtitleMimeTypeFromUrl(url)
 }
 

@@ -133,6 +133,9 @@ open class AnimeRepository(
     open fun getMiruroVerificationController(): MiruroVerificationController? =
         getMiruroGeckoManager()?.verificationController
 
+    open fun getLastMiruroStreamError(): com.example.data.anicli.MiruroSearchException? =
+        (resolvedMiruroProvider as? MiruroProvider)?.lastStreamResolutionError
+
     open suspend fun clearMiruroBrowserData(): Boolean =
         getMiruroGeckoManager()?.clearMiruroBrowserData() ?: false
 
