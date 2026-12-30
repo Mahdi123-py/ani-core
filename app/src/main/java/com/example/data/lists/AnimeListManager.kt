@@ -47,6 +47,10 @@ class AnimeListManager private constructor(context: Context) {
         loadFromPrefs()
     }
 
+    fun reloadFromPreferences() {
+        loadFromPrefs()
+    }
+
     private fun loadFromPrefs() {
         val listsJson = prefs.getString("lists_meta", null)
         val lists = mutableListOf<UserAnimeList>()

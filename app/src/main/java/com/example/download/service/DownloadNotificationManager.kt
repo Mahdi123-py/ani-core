@@ -20,6 +20,7 @@ class DownloadNotificationManager(private val context: Context) {
     companion object {
         const val CHANNEL_ID = "anicore_downloads_channel"
         private const val CHANNEL_NAME = "AniCore Downloads"
+        const val GROUP_KEY = "com.example.anicore.DOWNLOADS_GROUP"
         const val NOTIFICATION_ID_BASE = 5000
 
         const val PHASE_SUBTITLE = "subtitle"
@@ -36,6 +37,19 @@ class DownloadNotificationManager(private val context: Context) {
         private val notificationIdsByDownloadId = ConcurrentHashMap<String, Int>()
         private val assignedIds = ConcurrentHashMap.newKeySet<Int>()
         private val fallbackCounter = AtomicInteger(NOTIFICATION_ID_BASE + 20000)
+
+        private val activePhaseByDownloadId = ConcurrentHashMap<String, String>()
+        private val finalizingDownloadIds = ConcurrentHashMap.newKeySet<String>()
+        private val throttleMap = ConcurrentHashMap<String, ThrottleState>()
+
+        fun getActivePhase(downloadId: String): String? = activePhaseByDownloadId[downloadId]
+
+        fun isFinalizing(downloadId: String): Boolean = finalizingDownloadIds.contains(downloadId)
+
+        fun clearTaskMetadata(downloadId: String) {
+            activePhaseByDownloadId.remove(downloadId)
+            finalizingDownloadIds.remove(downloadId)
+        }
 
         /**
          * Returns a stable, strictly unique notification ID for [downloadId] that never collides
@@ -107,8 +121,6 @@ class DownloadNotificationManager(private val context: Context) {
         val lastPhase: String?
     )
 
-    private val throttleMap = ConcurrentHashMap<String, ThrottleState>()
-
     init {
         createChannel()
     }
@@ -170,46 +182,17 @@ class DownloadNotificationManager(private val context: Context) {
         )
     }
 
-    fun showProgress(
+    fun buildProgressNotification(
         record: DownloadRecord,
         activePhase: String? = null,
         isFinalizing: Boolean = false,
-        force: Boolean = false
-    ) {
-        if (record.status == DownloadState.CANCELED) {
-            cancel(record.downloadId)
-            return
-        }
-        if (record.status == DownloadState.PAUSED) {
-            showPaused(record)
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        val hasKnownTotal = record.totalBytes > 0L || record.totalSegments > 0
-        val currentPct = if (hasKnownTotal) record.progressPercent.coerceIn(0, 100) else -1
-
-        if (!force && !isFinalizing) {
-            val prev = throttleMap[record.downloadId]
-            if (prev != null &&
-                prev.lastStatus == record.status &&
-                prev.lastPhase == activePhase &&
-                (now - prev.lastTimestampMs) < PROGRESS_THROTTLE_MS &&
-                currentPct < 100
-            ) {
-                return
-            }
-        }
-        throttleMap[record.downloadId] = ThrottleState(
-            lastTimestampMs = now,
-            lastPercent = currentPct,
-            lastStatus = record.status,
-            lastPhase = activePhase
-        )
-
+        grouped: Boolean = false
+    ): android.app.Notification {
         val notifId = getNotificationId(record.downloadId)
         val contentIntent = createContentPendingIntent(record, notifId)
         val componentSummary = formatComponentSummary(record, activePhase)
+        val hasKnownTotal = record.totalBytes > 0L || record.totalSegments > 0
+        val currentPct = if (hasKnownTotal) record.progressPercent.coerceIn(0, 100) else -1
 
         val progressSummary = when {
             isFinalizing -> {
@@ -274,6 +257,10 @@ class DownloadNotificationManager(private val context: Context) {
             .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent)
 
+        if (grouped) {
+            builder.setGroup(GROUP_KEY)
+        }
+
         // Expose Pause and Cancel while downloading/queued, but omit destructive actions while finalizing
         if (!isFinalizing) {
             val pausePendingIntent = createServiceActionPendingIntent(
@@ -300,12 +287,192 @@ class DownloadNotificationManager(private val context: Context) {
             )
         }
 
+        return builder.build()
+    }
+
+    fun buildForegroundSummaryNotification(
+        title: String,
+        body: String,
+        primaryDownloadId: String,
+        progress: Int,
+        indeterminate: Boolean,
+        asGroupSummary: Boolean,
+        pauseAllPendingIntent: PendingIntent
+    ): android.app.Notification {
+        val openDownloadsIntent = MainActivity.createOpenDownloadsIntent(
+            context = context,
+            downloadId = primaryDownloadId
+        )
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSubText("AniCore · Active Downloads")
+            .setContentTitle(title)
+            .setContentText(body)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setProgress(100, progress.coerceIn(0, 100), indeterminate)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    context,
+                    DownloadForegroundService.NOTIFICATION_ID,
+                    openDownloadsIntent,
+                    pendingFlags
+                )
+            )
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Pause All",
+                pauseAllPendingIntent
+            )
+
+        if (asGroupSummary) {
+            builder.setGroup(GROUP_KEY).setGroupSummary(true)
+        }
+
+        return builder.build()
+    }
+
+    /**
+     * Unified progress entry point used by [com.example.download.DownloadManager].
+     *
+     * When a single active/queued task is running, updates the single foreground service
+     * notification ID ([DownloadForegroundService.NOTIFICATION_ID]) directly and cancels
+     * any stale per-task ID so exactly one notification is shown.
+     *
+     * When multiple tasks run concurrently, posts each task as a grouped child under
+     * [GROUP_KEY] while [DownloadForegroundService] displays the group summary.
+     */
+    fun showManagedProgress(
+        record: DownloadRecord,
+        activePhase: String? = null,
+        isFinalizing: Boolean = false,
+        force: Boolean = false,
+        activeTaskCount: Int = 1
+    ) {
+        if (record.status == DownloadState.CANCELED) {
+            cancel(record.downloadId)
+            return
+        }
+        if (record.status == DownloadState.PAUSED) {
+            showPaused(record)
+            return
+        }
+
+        if (activePhase != null) {
+            activePhaseByDownloadId[record.downloadId] = activePhase
+        }
+        if (isFinalizing) {
+            finalizingDownloadIds.add(record.downloadId)
+        } else {
+            finalizingDownloadIds.remove(record.downloadId)
+        }
+
+        if (!shouldNotifyProgress(record, activePhase, isFinalizing, force)) {
+            return
+        }
+
+        val nm = getNotificationManager() ?: return
+        val perTaskId = getNotificationId(record.downloadId)
+        if (activeTaskCount <= 1) {
+            val notification = buildProgressNotification(
+                record = record,
+                activePhase = activePhase ?: activePhaseByDownloadId[record.downloadId],
+                isFinalizing = isFinalizing,
+                grouped = false
+            )
+            runCatching {
+                nm.cancel(perTaskId)
+                nm.notify(DownloadForegroundService.NOTIFICATION_ID, notification)
+            }
+        } else {
+            val notification = buildProgressNotification(
+                record = record,
+                activePhase = activePhase ?: activePhaseByDownloadId[record.downloadId],
+                isFinalizing = isFinalizing,
+                grouped = true
+            )
+            runCatching {
+                nm.notify(perTaskId, notification)
+            }
+        }
+    }
+
+    private fun shouldNotifyProgress(
+        record: DownloadRecord,
+        activePhase: String?,
+        isFinalizing: Boolean,
+        force: Boolean
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        val hasKnownTotal = record.totalBytes > 0L || record.totalSegments > 0
+        val currentPct = if (hasKnownTotal) record.progressPercent.coerceIn(0, 100) else -1
+
+        if (!force && !isFinalizing) {
+            val prev = throttleMap[record.downloadId]
+            if (prev != null &&
+                prev.lastStatus == record.status &&
+                prev.lastPhase == activePhase &&
+                (now - prev.lastTimestampMs) < PROGRESS_THROTTLE_MS &&
+                currentPct < 100
+            ) {
+                return false
+            }
+        }
+        throttleMap[record.downloadId] = ThrottleState(
+            lastTimestampMs = now,
+            lastPercent = currentPct,
+            lastStatus = record.status,
+            lastPhase = activePhase
+        )
+        return true
+    }
+
+    fun showProgress(
+        record: DownloadRecord,
+        activePhase: String? = null,
+        isFinalizing: Boolean = false,
+        force: Boolean = false
+    ) {
+        if (record.status == DownloadState.CANCELED) {
+            cancel(record.downloadId)
+            return
+        }
+        if (record.status == DownloadState.PAUSED) {
+            showPaused(record)
+            return
+        }
+
+        if (activePhase != null) {
+            activePhaseByDownloadId[record.downloadId] = activePhase
+        }
+        if (isFinalizing) {
+            finalizingDownloadIds.add(record.downloadId)
+        } else {
+            finalizingDownloadIds.remove(record.downloadId)
+        }
+
+        if (!shouldNotifyProgress(record, activePhase, isFinalizing, force)) {
+            return
+        }
+
+        val notifId = getNotificationId(record.downloadId)
+        val notification = buildProgressNotification(
+            record = record,
+            activePhase = activePhase,
+            isFinalizing = isFinalizing,
+            grouped = false
+        )
+
         runCatching {
-            getNotificationManager()?.notify(notifId, builder.build())
+            getNotificationManager()?.notify(notifId, notification)
         }
     }
 
     fun showPaused(record: DownloadRecord) {
+        clearTaskMetadata(record.downloadId)
         val notifId = getNotificationId(record.downloadId)
         val contentIntent = createContentPendingIntent(record, notifId)
         val componentSummary = formatComponentSummary(record)
@@ -384,6 +551,7 @@ class DownloadNotificationManager(private val context: Context) {
     }
 
     fun showCompleted(record: DownloadRecord) {
+        clearTaskMetadata(record.downloadId)
         throttleMap.remove(record.downloadId)
         val notifId = getNotificationId(record.downloadId)
         val contentIntent = createContentPendingIntent(record, notifId)
@@ -416,6 +584,7 @@ class DownloadNotificationManager(private val context: Context) {
     }
 
     fun showFailed(record: DownloadRecord) {
+        clearTaskMetadata(record.downloadId)
         throttleMap.remove(record.downloadId)
         val notifId = getNotificationId(record.downloadId)
         val contentIntent = createContentPendingIntent(record, notifId)
@@ -467,6 +636,7 @@ class DownloadNotificationManager(private val context: Context) {
     }
 
     fun cancel(downloadId: String) {
+        clearTaskMetadata(downloadId)
         throttleMap.remove(downloadId)
         val notifId = getNotificationId(downloadId)
         runCatching {

@@ -256,6 +256,22 @@ class AniCoreNetworkManager private constructor(private val context: Context) {
         }
     }
 
+    fun reloadSettingsFromPreferences() {
+        _isInternalVpnEnabled.value = prefs.getBoolean(KEY_INTERNAL_VPN_ENABLED, false)
+        _isApiTunnelEnabled.value = prefs.getBoolean(KEY_API_TUNNEL_ENABLED, false)
+        _showVpnQuickAccess.value = prefs.getBoolean(KEY_SHOW_VPN_QUICK_ACCESS, true)
+        _scanMode.value = try {
+            AetherScanMode.valueOf(
+                prefs.getString(KEY_SCAN_MODE, AetherScanMode.BALANCED.name) ?: AetherScanMode.BALANCED.name
+            )
+        } catch (_: Exception) {
+            AetherScanMode.BALANCED
+        }
+        val advConfig = loadAetherAdvancedConfigFromPrefs()
+        _aetherAdvancedConfig.value = advConfig
+        _advancedConfig.value = advConfig.toLegacy()
+    }
+
     private fun loadAetherAdvancedConfigFromPrefs(): AetherAdvancedConfig {
         val storedSchemaVersion = prefs.getInt(KEY_ADV_CONFIG_SCHEMA_VERSION, 1)
         val rawProto = prefs.getString(KEY_ADV_TRANSPORT, AetherProtocol.WIREGUARD.name)

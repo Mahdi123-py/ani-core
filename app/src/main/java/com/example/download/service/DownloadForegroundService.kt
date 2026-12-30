@@ -10,9 +10,6 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import androidx.core.app.NotificationCompat
-import com.example.MainActivity
-import com.example.R
 import com.example.download.DownloadManager
 import com.example.download.model.DownloadState
 import kotlinx.coroutines.CoroutineScope
@@ -66,17 +63,18 @@ class DownloadForegroundService : Service() {
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var isForegroundStarted = false
+    private val notifManager by lazy { DownloadNotificationManager(applicationContext) }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForegroundWithNotification("Preparing episode download...", 0, true)
+        startForegroundWithInitialNotification()
         observeDownloads()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!isForegroundStarted) {
-            startForegroundWithNotification("Managing episode downloads...", 0, true)
+            startForegroundWithInitialNotification()
         }
 
         val manager = DownloadManager.getInstance(applicationContext)
@@ -159,8 +157,9 @@ class DownloadForegroundService : Service() {
             }.collectLatest { (records, activeSubCount) ->
                 val active = records.filter { it.status == DownloadState.DOWNLOADING }
                 val queued = records.filter { it.status == DownloadState.QUEUED }
+                val videoTaskCount = active.size + queued.size
 
-                if (active.isEmpty() && queued.isEmpty() && activeSubCount <= 0) {
+                if (videoTaskCount == 0 && activeSubCount <= 0) {
                     releaseWakeLock()
                     stopForegroundSafely()
                     stopSelf()
@@ -172,8 +171,9 @@ class DownloadForegroundService : Service() {
                 val primary = active.firstOrNull() ?: queued.firstOrNull()
                 val now = System.currentTimeMillis()
                 val taskSignature = "${active.size}_${queued.size}_$activeSubCount"
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
 
-                if (primary != null) {
+                if (primary != null && videoTaskCount == 1) {
                     val hasKnownTotal = primary.totalBytes > 0L || primary.totalSegments > 0
                     val progressPct = if (hasKnownTotal) primary.progressPercent.coerceIn(0, 100) else 0
                     val stateChanged = primary.downloadId != lastPrimaryId ||
@@ -187,35 +187,57 @@ class DownloadForegroundService : Service() {
                     lastPrimaryStatus = primary.status
                     lastTaskSignature = taskSignature
 
-                    val title = "${primary.animeTitle} · Episode ${primary.episodeNumber}"
-                    val componentSummary = DownloadNotificationManager.formatComponentSummary(primary)
-                    val speed = primary.formattedSpeed()
-                    val eta = primary.formattedEta()
-                    val statusParts = listOfNotNull(
-                        componentSummary.takeIf { it.isNotBlank() },
-                        if (hasKnownTotal) "$progressPct%" else null,
-                        if (primary.totalBytes > 0L) {
-                            "${DownloadNotificationManager.formatBytes(primary.downloadedBytes)} / ${DownloadNotificationManager.formatBytes(primary.totalBytes)}"
-                        } else if (primary.downloadedBytes > 0L) {
-                            DownloadNotificationManager.formatBytes(primary.downloadedBytes)
-                        } else null,
-                        speed.takeIf { it.isNotBlank() },
-                        eta.takeIf { it.isNotBlank() },
-                        if (active.size + queued.size > 1) "+${active.size + queued.size - 1} more" else null
+                    val notification = notifManager.buildProgressNotification(
+                        record = primary,
+                        activePhase = DownloadNotificationManager.getActivePhase(primary.downloadId),
+                        isFinalizing = DownloadNotificationManager.isFinalizing(primary.downloadId),
+                        grouped = false
                     )
-                    val body = if (primary.status == DownloadState.DOWNLOADING) {
-                        statusParts.joinToString(" · ")
-                    } else {
-                        "$componentSummary · Queued for download"
+                    // Ensure no stale per-task notification coexists alongside NOTIFICATION_ID
+                    nm?.cancel(notifManager.getNotificationId(primary.downloadId))
+                    nm?.notify(NOTIFICATION_ID, notification)
+                } else if (primary != null && videoTaskCount > 1) {
+                    val hasKnownTotal = primary.totalBytes > 0L || primary.totalSegments > 0
+                    val progressPct = if (hasKnownTotal) primary.progressPercent.coerceIn(0, 100) else 0
+                    val stateChanged = primary.downloadId != lastPrimaryId ||
+                        primary.status != lastPrimaryStatus ||
+                        taskSignature != lastTaskSignature
+                    if (!stateChanged && progressPct < 100 && (now - lastNotifTimeMs) < 500L) {
+                        return@collectLatest
                     }
+                    lastNotifTimeMs = now
+                    lastPrimaryId = primary.downloadId
+                    lastPrimaryStatus = primary.status
+                    lastTaskSignature = taskSignature
 
-                    updateNotification(
-                        title = title,
-                        body = body,
+                    val summaryTitle = "AniCore · $videoTaskCount Active Downloads"
+                    val summaryBody = buildList {
+                        if (active.isNotEmpty()) add("${active.size} downloading")
+                        if (queued.isNotEmpty()) add("${queued.size} queued")
+                        if (activeSubCount > 0) add("$activeSubCount subtitle")
+                    }.joinToString(" · ")
+
+                    val summaryNotification = notifManager.buildForegroundSummaryNotification(
+                        title = summaryTitle,
+                        body = summaryBody,
+                        primaryDownloadId = primary.downloadId,
                         progress = progressPct,
                         indeterminate = !hasKnownTotal,
-                        primaryDownloadId = primary.downloadId
+                        asGroupSummary = true,
+                        pauseAllPendingIntent = createPauseAllPendingIntent()
                     )
+                    nm?.notify(NOTIFICATION_ID, summaryNotification)
+
+                    // Ensure active/queued children are published under the shared group
+                    (active + queued).forEach { item ->
+                        val childNotif = notifManager.buildProgressNotification(
+                            record = item,
+                            activePhase = DownloadNotificationManager.getActivePhase(item.downloadId),
+                            isFinalizing = DownloadNotificationManager.isFinalizing(item.downloadId),
+                            grouped = true
+                        )
+                        nm?.notify(notifManager.getNotificationId(item.downloadId), childNotif)
+                    }
                 } else {
                     val stateChanged = lastPrimaryId.isNotEmpty() || taskSignature != lastTaskSignature
                     if (!stateChanged && (now - lastNotifTimeMs) < 500L) {
@@ -226,13 +248,20 @@ class DownloadForegroundService : Service() {
                     lastPrimaryStatus = null
                     lastTaskSignature = taskSignature
 
-                    updateNotification(
-                        title = "AniCore · Downloading Subtitle",
+                    val subNotification = notifManager.buildForegroundSummaryNotification(
+                        title = if (activeSubCount > 1) {
+                            "AniCore · Downloading $activeSubCount Subtitles"
+                        } else {
+                            "AniCore · Downloading Subtitle"
+                        },
                         body = "Saving subtitle track for offline playback...",
+                        primaryDownloadId = "",
                         progress = 0,
                         indeterminate = true,
-                        primaryDownloadId = ""
+                        asGroupSummary = false,
+                        pauseAllPendingIntent = createPauseAllPendingIntent()
                     )
+                    nm?.notify(NOTIFICATION_ID, subNotification)
                 }
             }
         }
@@ -263,18 +292,42 @@ class DownloadForegroundService : Service() {
         }
     }
 
-    private fun startForegroundWithNotification(
-        body: String,
-        progress: Int,
-        indeterminate: Boolean
-    ) {
-        val notification = buildNotification(
-            title = "AniCore · Background Downloader",
-            body = body,
-            progress = progress,
-            indeterminate = indeterminate,
-            primaryDownloadId = ""
-        )
+    private fun startForegroundWithInitialNotification() {
+        val manager = DownloadManager.getInstance(applicationContext)
+        val records = manager.downloadsFlow.value
+        val active = records.filter { it.status == DownloadState.DOWNLOADING }
+        val queued = records.filter { it.status == DownloadState.QUEUED }
+        val videoTaskCount = active.size + queued.size
+        val primary = active.firstOrNull() ?: queued.firstOrNull()
+
+        val notification = if (primary != null && videoTaskCount == 1) {
+            notifManager.buildProgressNotification(
+                record = primary,
+                activePhase = DownloadNotificationManager.getActivePhase(primary.downloadId),
+                isFinalizing = DownloadNotificationManager.isFinalizing(primary.downloadId),
+                grouped = false
+            )
+        } else {
+            val body = if (videoTaskCount > 1) {
+                "${active.size} downloading · ${queued.size} queued"
+            } else {
+                "Preparing episode download..."
+            }
+            notifManager.buildForegroundSummaryNotification(
+                title = if (videoTaskCount > 1) {
+                    "AniCore · $videoTaskCount Active Downloads"
+                } else {
+                    "AniCore · Background Downloader"
+                },
+                body = body,
+                primaryDownloadId = primary?.downloadId.orEmpty(),
+                progress = 0,
+                indeterminate = true,
+                asGroupSummary = videoTaskCount > 1,
+                pauseAllPendingIntent = createPauseAllPendingIntent()
+            )
+        }
+
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -299,66 +352,18 @@ class DownloadForegroundService : Service() {
         }
     }
 
-    private fun updateNotification(
-        title: String,
-        body: String,
-        progress: Int,
-        indeterminate: Boolean,
-        primaryDownloadId: String
-    ) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        nm.notify(
-            NOTIFICATION_ID,
-            buildNotification(title, body, progress, indeterminate, primaryDownloadId)
-        )
-    }
-
-    private fun buildNotification(
-        title: String,
-        body: String,
-        progress: Int,
-        indeterminate: Boolean,
-        primaryDownloadId: String
-    ): android.app.Notification {
-        val openDownloadsIntent = MainActivity.createOpenDownloadsIntent(
-            context = this,
-            downloadId = primaryDownloadId
-        )
+    private fun createPauseAllPendingIntent(): PendingIntent {
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
             (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
-
         val pauseAllIntent = Intent(this, DownloadForegroundService::class.java).apply {
             action = ACTION_PAUSE_ALL
         }
-        val pauseAllPendingIntent = PendingIntent.getService(
+        return PendingIntent.getService(
             this,
             NOTIFICATION_ID + 1,
             pauseAllIntent,
             pendingFlags
         )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setSubText("AniCore · Active Downloads")
-            .setContentTitle(title)
-            .setContentText(body)
-            .setOnlyAlertOnce(true)
-            .setOngoing(true)
-            .setProgress(100, progress.coerceIn(0, 100), indeterminate)
-            .setContentIntent(
-                PendingIntent.getActivity(
-                    this,
-                    NOTIFICATION_ID,
-                    openDownloadsIntent,
-                    pendingFlags
-                )
-            )
-            .addAction(
-                android.R.drawable.ic_media_pause,
-                "Pause All",
-                pauseAllPendingIntent
-            )
-            .build()
     }
 
     private fun createNotificationChannel() {

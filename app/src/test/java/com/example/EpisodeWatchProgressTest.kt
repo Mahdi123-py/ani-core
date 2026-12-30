@@ -111,6 +111,11 @@ class EpisodeWatchProgressTest {
                 entriesFlow.value = entriesFlow.value + entity
                 return 1L
             }
+            override suspend fun insertAll(entities: List<TrackedCalendarAnimeEntity>) {
+                val map = entriesFlow.value.associateBy { it.animeId }.toMutableMap()
+                entities.forEach { map[it.animeId] = it }
+                entriesFlow.value = map.values.toList()
+            }
             override suspend fun update(entity: TrackedCalendarAnimeEntity) {
                 entriesFlow.value = entriesFlow.value.map { if (it.animeId == entity.animeId) entity else it }
             }
@@ -118,6 +123,11 @@ class EpisodeWatchProgressTest {
                 val before = entriesFlow.value.size
                 entriesFlow.value = entriesFlow.value.filterNot { it.animeId == animeId }
                 return before - entriesFlow.value.size
+            }
+            override suspend fun deleteAll(): Int {
+                val count = entriesFlow.value.size
+                entriesFlow.value = emptyList()
+                return count
             }
         }
         val offlineClient = okhttp3.OkHttpClient.Builder()

@@ -172,6 +172,11 @@ open class AnimeRepository(
         loadHistory()
     }
 
+    fun reloadFromPreferences() {
+        selectedAudioVariants.clear()
+        loadHistory()
+    }
+
     fun getSelectedAudioVariantId(animeId: String): String {
         val key = animeId.trim()
         if (key.isBlank()) return "sub"

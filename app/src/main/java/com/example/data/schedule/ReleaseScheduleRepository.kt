@@ -100,6 +100,11 @@ class ReleaseScheduleRepository(
         loadCachedSchedules()
     }
 
+    fun reloadFromStorage() {
+        loadCachedSchedules()
+        _trackedMutationTick.update { it + 1 }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observeIsTracked(animeId: String): Flow<Boolean> {
         val cleanId = animeId.trim()

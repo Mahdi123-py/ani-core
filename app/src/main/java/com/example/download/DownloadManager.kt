@@ -125,6 +125,12 @@ class DownloadManager(private val context: Context) {
         }
     }
 
+    private fun activeVideoTaskCount(): Int {
+        return repository.recordsFlow.value.count {
+            it.status == DownloadState.DOWNLOADING || it.status == DownloadState.QUEUED
+        }
+    }
+
     fun ensureQueueProcessing() {
         triggerQueueProcessing()
     }
@@ -423,10 +429,11 @@ class DownloadManager(private val context: Context) {
                 selectedSubtitleUrl = subtitleOption.url,
                 status = DownloadState.DOWNLOADING
             )
-            notificationManager.showProgress(
+            notificationManager.showManagedProgress(
                 record = subNotifRecord,
                 activePhase = DownloadNotificationManager.PHASE_SUBTITLE,
-                force = true
+                force = true,
+                activeTaskCount = activeVideoTaskCount() + activeSubtitleJobs.size.coerceAtLeast(1)
             )
 
             val client = streamClient ?: networkManager.getOkHttpClient(TrafficPurpose.STREAM)
@@ -766,7 +773,11 @@ class DownloadManager(private val context: Context) {
         )
 
         repository.saveOrUpdate(record)
-        notificationManager.showProgress(record, force = true)
+        notificationManager.showManagedProgress(
+            record = record,
+            force = true,
+            activeTaskCount = activeVideoTaskCount()
+        )
         triggerQueueProcessing()
         return downloadId
     }
@@ -887,7 +898,11 @@ class DownloadManager(private val context: Context) {
         )
 
         repository.saveOrUpdate(record)
-        notificationManager.showProgress(record, force = true)
+        notificationManager.showManagedProgress(
+            record = record,
+            force = true,
+            activeTaskCount = activeVideoTaskCount()
+        )
         triggerQueueProcessing()
         return downloadId
     }
@@ -1037,7 +1052,11 @@ class DownloadManager(private val context: Context) {
             }
         }
         if (resumedRecord != null) {
-            notificationManager.showProgress(resumedRecord, force = true)
+            notificationManager.showManagedProgress(
+                record = resumedRecord,
+                force = true,
+                activeTaskCount = activeVideoTaskCount()
+            )
             triggerQueueProcessing()
         }
     }
@@ -1063,7 +1082,11 @@ class DownloadManager(private val context: Context) {
                     repository.saveOrUpdate(updated)
                 }
             }
-            notificationManager.showProgress(retriedRecord, force = true)
+            notificationManager.showManagedProgress(
+                record = retriedRecord,
+                force = true,
+                activeTaskCount = activeVideoTaskCount()
+            )
             triggerQueueProcessing()
         }
     }
@@ -1383,7 +1406,11 @@ class DownloadManager(private val context: Context) {
                         repository.saveOrUpdate(updated)
                     }
                 } ?: return@launch
-                notificationManager.showProgress(currentRecord, force = true)
+                notificationManager.showManagedProgress(
+                    record = currentRecord,
+                    force = true,
+                    activeTaskCount = activeVideoTaskCount()
+                )
 
             try {
                 if (!DownloadStorage.hasEnoughStorage(context)) {
@@ -1443,10 +1470,11 @@ class DownloadManager(private val context: Context) {
                             availableQualities = currentRecord.parseAvailableQualities()
                         )
                     } else {
-                        notificationManager.showProgress(
+                        notificationManager.showManagedProgress(
                             record = currentRecord,
                             activePhase = DownloadNotificationManager.PHASE_SUBTITLE,
-                            force = true
+                            force = true,
+                            activeTaskCount = activeVideoTaskCount()
                         )
                         val subRes = aniCli.downloadSubtitle(
                             subtitleOption = subOpt,
@@ -1546,9 +1574,10 @@ class DownloadManager(private val context: Context) {
                             mediaType = mediaType,
                             updatedAt = now
                         )
-                        notificationManager.showProgress(
+                        notificationManager.showManagedProgress(
                             record = currentRecord,
-                            activePhase = DownloadNotificationManager.PHASE_VIDEO
+                            activePhase = DownloadNotificationManager.PHASE_VIDEO,
+                            activeTaskCount = activeVideoTaskCount()
                         )
                         repository.saveOrUpdate(currentRecord, persistToDisk = shouldPersistToDisk)
                     },
@@ -1571,11 +1600,12 @@ class DownloadManager(private val context: Context) {
                     return@launch
                 }
 
-                notificationManager.showProgress(
+                notificationManager.showManagedProgress(
                     record = currentRecord,
                     activePhase = DownloadNotificationManager.PHASE_FINALIZING,
                     isFinalizing = true,
-                    force = true
+                    force = true,
+                    activeTaskCount = activeVideoTaskCount()
                 )
 
                 if (!isValidLocalFile(finalFile)) {

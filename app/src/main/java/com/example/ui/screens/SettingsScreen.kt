@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -64,6 +65,7 @@ import com.example.data.models.PlaybackStream
 import com.example.ui.components.design.GlassTopBar
 import com.example.ui.screens.settings.AboutSettingsPage
 import com.example.ui.screens.settings.AiTranslationSettingsPage
+import com.example.ui.screens.settings.BackupRestoreSettingsPage
 import com.example.ui.screens.settings.ContentProvidersSettingsPage
 import com.example.ui.screens.settings.DonationsSettingsPage
 import com.example.ui.screens.settings.DownloadsSettingsPage
@@ -79,6 +81,7 @@ enum class SettingsCategory {
     AI_TRANSLATION,
     VPN_NETWORK,
     DOWNLOADS,
+    BACKUP_RESTORE,
     DONATIONS,
     HELP,
     ABOUT
@@ -142,6 +145,9 @@ fun SettingsScreen(
                     onPlayStream = onPlayStream,
                     onPlayDownloadedRecord = onPlayDownloadedRecord
                 )
+            }
+            SettingsCategory.BACKUP_RESTORE -> {
+                BackupRestoreSettingsPage(onBack = { activeCategory = SettingsCategory.MAIN })
             }
             SettingsCategory.DONATIONS -> {
                 DonationsSettingsPage(onBack = { activeCategory = SettingsCategory.MAIN })
@@ -282,6 +288,14 @@ private fun SettingsOverview(
                     subtitle = "Offline episodes & storage manager",
                     onClick = { onNavigateTo(SettingsCategory.DOWNLOADS) },
                     testTag = "settings_cat_downloads"
+                )
+                SettingsDivider()
+                SettingsRow(
+                    icon = Icons.Rounded.Backup,
+                    title = "Backup & Restore",
+                    subtitle = "AES-256 encrypted export & restore (.acbackup)",
+                    onClick = { onNavigateTo(SettingsCategory.BACKUP_RESTORE) },
+                    testTag = "settings_cat_backup_restore"
                 )
             }
 

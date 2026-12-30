@@ -24,9 +24,15 @@ interface TrackedCalendarAnimeDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfAbsent(entity: TrackedCalendarAnimeEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<TrackedCalendarAnimeEntity>)
+
     @Update
     suspend fun update(entity: TrackedCalendarAnimeEntity)
 
     @Query("DELETE FROM release_calendar_tracked WHERE animeId = :animeId")
     suspend fun deleteById(animeId: String): Int
+
+    @Query("DELETE FROM release_calendar_tracked")
+    suspend fun deleteAll(): Int
 }

@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.anicore.uepbnw"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 112
+    versionName = "1.1.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -207,6 +207,7 @@ dependencies {
   implementation(libs.geckoview)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
+  implementation(libs.bcprov.jdk18on)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

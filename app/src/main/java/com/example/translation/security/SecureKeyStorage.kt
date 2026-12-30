@@ -201,4 +201,61 @@ object SecureKeyStorage {
             .remove(PREF_LEGACY_OPENCODE_KEY_IV)
             .apply()
     }
+
+    /**
+     * Reads all stored API keys decrypted strictly in memory for encrypted backup export.
+     * Callers must never log these values or write them to disk unencrypted.
+     */
+    fun getAllDecryptedKeys(context: Context): Map<String, String> {
+        val prefs = getPrefs(context)
+        val all = prefs.all
+        val result = LinkedHashMap<String, String>()
+
+        getGoogleApiKey(context).takeIf { it.isNotBlank() }?.let {
+            result["google_ai_studio"] = it
+        }
+        getCustomApiKey(context).takeIf { it.isNotBlank() }?.let {
+            result["__legacy_custom__"] = it
+        }
+        for (key in all.keys) {
+            if (key.startsWith(PREF_PROVIDER_KEY_CIPHER_PREFIX)) {
+                val providerId = key.removePrefix(PREF_PROVIDER_KEY_CIPHER_PREFIX)
+                if (providerId.isNotBlank() && providerId != "google_ai_studio") {
+                    getProviderApiKey(context, providerId).takeIf { it.isNotBlank() }?.let {
+                        result[providerId] = it
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Atomically replaces all stored API keys (re-encrypting each value via Android Keystore).
+     * Returns `true` if SharedPreferences commit succeeded.
+     */
+    fun replaceAllKeys(context: Context, keys: Map<String, String>): Boolean {
+        val prefs = getPrefs(context)
+        val editor = prefs.edit().clear()
+        for ((providerId, rawKey) in keys) {
+            val trimmed = rawKey.trim()
+            if (trimmed.isEmpty()) continue
+            val encrypted = encrypt(trimmed) ?: return false
+            when (providerId) {
+                "google_ai_studio" -> {
+                    editor.putString(PREF_GOOGLE_KEY_CIPHER, encrypted.first)
+                    editor.putString(PREF_GOOGLE_KEY_IV, encrypted.second)
+                }
+                "__legacy_custom__" -> {
+                    editor.putString(PREF_CUSTOM_KEY_CIPHER, encrypted.first)
+                    editor.putString(PREF_CUSTOM_KEY_IV, encrypted.second)
+                }
+                else -> {
+                    editor.putString("$PREF_PROVIDER_KEY_CIPHER_PREFIX$providerId", encrypted.first)
+                    editor.putString("$PREF_PROVIDER_KEY_IV_PREFIX$providerId", encrypted.second)
+                }
+            }
+        }
+        return editor.commit()
+    }
 }
